@@ -9,6 +9,7 @@ export interface Settings {
   hudOnStart: boolean;
   bitrateMbps: number;
   lowLatency: boolean;
+  fastLaunch: boolean;
   recordDir: string;
   screenshotDir: string;
 }
@@ -17,7 +18,7 @@ export const configDir = () => path.join(process.env.XDG_CONFIG_HOME || path.joi
 export const cacheDir = () => path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'jcloudplay');
 
 export function loadSettings(): Settings {
-  const def: Settings = { autoSkip: true, hudOnStart: false, bitrateMbps: 8, lowLatency: false, recordDir: '', screenshotDir: '' };
+  const def: Settings = { autoSkip: true, hudOnStart: false, bitrateMbps: 8, lowLatency: false, fastLaunch: true, recordDir: '', screenshotDir: '' };
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(configDir(), 'settings.json'), 'utf8'));
     const expand = (p: unknown) => (typeof p === 'string' && p.trim() ? p.trim().replace(/^~(?=$|\/)/, os.homedir()) : '');
@@ -27,6 +28,7 @@ export function loadSettings(): Settings {
       hudOnStart: typeof raw.hudOnStart === 'boolean' ? raw.hudOnStart : def.hudOnStart,
       bitrateMbps: Number.isFinite(mbps) ? Math.min(40, Math.max(1, mbps)) : def.bitrateMbps,
       lowLatency: typeof raw.lowLatency === 'boolean' ? raw.lowLatency : def.lowLatency,
+      fastLaunch: typeof raw.fastLaunch === 'boolean' ? raw.fastLaunch : def.fastLaunch,
       recordDir: expand(raw.recordDir),
       screenshotDir: expand(raw.screenshotDir),
     };

@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, powerSaveBlocker } from 'electron';
 import * as path from 'path';
 import { logger } from './logger';
 import { runCatalogExport } from './catalog';
+import { loadSettings } from './settings';
 import { registerSessionIpc } from './session';
 import { endSession, recoverPlaytime, startSession } from './playtime';
 
@@ -27,7 +28,7 @@ const directLaunch = process.argv.some((a) => a === '--game' || a.startsWith('--
 // What the Play button on the site does is purely client side: it stores the game in localStorage and
 // opens /gameplay, which builds the vendor stream from those keys. So we do the same without ever
 // rendering the game page. checks.json is a tiny same-origin file, just somewhere to reach the
-// site's localStorage and token. Set JCP_SLOW_LAUNCH=1 to use the old route through the game page.
+// site's localStorage and token. Turn off "Fast launch" in the launcher settings (or set JCP_SLOW_LAUNCH=1) to use the old route through the game page.
 const FAST_LAUNCH_SCRIPT = (id: string) => `(async () => {
   let tok = localStorage.getItem('jioGamesToken');
   try { const p = JSON.parse(tok); if (typeof p === 'string') tok = p; } catch (e) {}
@@ -113,7 +114,7 @@ async function currentGame(): Promise<number | null> {
 function launchGame(id: string) {
   launchedGameId = id;
   logger.info(`Direct launch: game ${id}`);
-  if (process.env.JCP_SLOW_LAUNCH !== '1') {
+  if (process.env.JCP_SLOW_LAUNCH !== '1' && loadSettings().fastLaunch) {
     void fastLaunch(id).then((ok) => {
       if (!ok) launchViaGamePage(id);
     });

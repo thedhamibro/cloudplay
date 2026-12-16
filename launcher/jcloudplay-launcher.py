@@ -51,7 +51,7 @@ CONF_DIR = os.path.join(os.environ.get('XDG_CONFIG_HOME', f'{HOME}/.config'), 'j
 STATE_FILE = f'{CONF_DIR}/launcher.json'
 PLAYTIME_FILE = os.path.join(os.environ.get('JCP_PLAYTIME_DIR') or CONF_DIR, 'playtime.jsonl')
 SETTINGS_FILE = f'{CONF_DIR}/settings.json'
-DEFAULT_SETTINGS = {'autoSkip': True, 'hudOnStart': False, 'bitrateMbps': 8, 'recordDir': '', 'screenshotDir': '', 'lowLatency': False}
+DEFAULT_SETTINGS = {'autoSkip': True, 'hudOnStart': False, 'bitrateMbps': 8, 'recordDir': '', 'screenshotDir': '', 'lowLatency': False, 'fastLaunch': True}
 STALE_DAYS = 7
 EXTRA_ELECTRON_ARGS = os.environ.get('JCP_ELECTRON_ARGS', '').split()
 
@@ -870,6 +870,11 @@ class Launcher(Adw.Application):
         low.set_active(bool(st.get('lowLatency', False)))
         low.connect('notify::active', lambda r, _p: self.set_setting('lowLatency', r.get_active()))
         g1.add(low)
+        fast = Adw.SwitchRow(title='Fast launch',
+                             subtitle='Goes straight to the stream. Turn off to open the game page and press Play like the website does')
+        fast.set_active(bool(st.get('fastLaunch', True)))
+        fast.connect('notify::active', lambda r, _p: self.set_setting('fastLaunch', r.get_active()))
+        g1.add(fast)
 
         g2 = Adw.PreferencesGroup(title='Recording and screenshots',
                                   description='In game: Ctrl+Shift+R records, Ctrl+Shift+P takes a screenshot.')
