@@ -5,8 +5,11 @@ Reads the catalog written by `electron . --export-catalog`, shows a searchable c
 starts the game window with `electron . --game <id>`. It never touches the stream itself.
 
 Keys: type to search, Enter launches the top result, Down moves into the grid, Enter launches the
-selected game, Ctrl+D favourite, Ctrl+R refresh catalog, Ctrl+1/2/3 All/Favourites/Recent,
-Escape clears the search.
+selected game, Ctrl+D favourite, Ctrl+M add/remove the game in the app menu, Ctrl+R refresh catalog,
+Ctrl+1/2/3 All/Favourites/Recent, Escape clears the search.
+
+No window: `--add-entry ID`, `--remove-entry ID`, `--list-entries` and `--refresh-entries` manage the
+app menu entries (see entries.py).
 """
 import json
 import os
@@ -20,6 +23,9 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 import gi
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import entries  # noqa: E402
 
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
@@ -53,6 +59,7 @@ CSS = b"""
 .jcp-sub { opacity: 0.6; font-size: 0.85em; }
 gridview > child { border-radius: 14px; }
 .jcp-star { margin: 6px; }
+.jcp-badge { margin: 6px; padding: 7px; border-radius: 999px; }
 """
 
 
@@ -82,8 +89,8 @@ class Game(GObject.Object):
 class Cell:
     """Widgets and state for one visible grid cell."""
 
-    def __init__(self, pic, label, sub, star):
-        self.pic, self.label, self.sub, self.star = pic, label, sub, star
+    def __init__(self, pic, label, sub, star, badge=None):
+        self.pic, self.label, self.sub, self.star, self.badge = pic, label, sub, star, badge
         self.game = None
         self.pos = 0
         self.star_handler = None
@@ -116,6 +123,7 @@ class Launcher(Adw.Application):
         self.refreshing = False
         state = load_json(STATE_FILE, {})
         self.fav = set(state.get('favorites', []))
+        self.entry_ids = entries.installed_ids()   # games that have an app menu entry
         self.recent = list(state.get('recent', []))
         self.mode = 'all'
         self.sort = 'name'
@@ -256,6 +264,7 @@ class Launcher(Adw.Application):
                                              Gtk.CallbackAction.new(lambda *_: (fn(), True)[1])))
 
         add_sc('<Control>d', self.toggle_fav_selected)
+        add_sc('<Control>m', self.toggle_entry_selected)
         add_sc('<Control>r', lambda: self.refresh_catalog(True))
         add_sc('<Control>1', lambda: self.tab_btns['all'].set_active(True))
         add_sc('<Control>2', lambda: self.tab_btns['fav'].set_active(True))
@@ -300,6 +309,7 @@ class Launcher(Adw.Application):
         self.row_dd.set_visible(bool(rows))
         self.refilter()
         self.update_view()
+        self.sync_entries(games)
 
     def refresh_catalog(self, announce):
         if self.refreshing:
@@ -454,8 +464,11 @@ class Launcher(Adw.Application):
         pic.set_size_request(176, 176)
         star = Gtk.ToggleButton(icon_name='non-starred-symbolic', halign=Gtk.Align.END, valign=Gtk.Align.START,
                                 css_classes=['circular', 'osd', 'jcp-star'], tooltip_text='Favourite (Ctrl+D)', focusable=False)
+        badge = Gtk.Image(icon_name='view-pin-symbolic', halign=Gtk.Align.START, valign=Gtk.Align.START,
+                          css_classes=['osd', 'jcp-badge'], tooltip_text='In the app menu (Ctrl+M)', visible=False)
         ov = Gtk.Overlay(child=pic)
         ov.add_overlay(star)
+        ov.add_overlay(badge)
         label = Gtk.Label(xalign=0, ellipsize=3, max_width_chars=18, css_classes=['jcp-name'])
         sub = Gtk.Label(xalign=0, ellipsize=3, max_width_chars=22, css_classes=['jcp-sub'])
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, css_classes=['jcp-card'])
@@ -463,7 +476,7 @@ class Launcher(Adw.Application):
         box.append(label)
         box.append(sub)
         li.set_child(box)
-        self.cells[li] = Cell(pic, label, sub, star)
+        self.cells[li] = Cell(pic, label, sub, star, badge)
 
     def on_bind(self, f, li):
         cell = self.cells[li]
@@ -475,6 +488,7 @@ class Launcher(Adw.Application):
         cell.pic.get_parent().get_parent().set_tooltip_text(g.tooltip())
         cell.star.set_active(g.id in self.fav)
         cell.star.set_icon_name('starred-symbolic' if g.id in self.fav else 'non-starred-symbolic')
+        cell.badge.set_visible(g.id in self.entry_ids)
         cell.star_handler = cell.star.connect('toggled', self.on_star, g)
         # GTK binds far more cells than are on screen (321 of 1058 even for a bare GridView), so covers
         # are only loaded for the ones in view; see fill_visible.
@@ -518,6 +532,56 @@ class Launcher(Adw.Application):
                     cell.star.handler_block(cell.star_handler)
                     cell.star.set_active(g.id in self.fav)
                     cell.star.handler_unblock(cell.star_handler)
+
+    # ---------- app menu entries ----------
+    def set_entry(self, g, on):
+        """Add or remove the app menu entry of one game (the cover is fetched if needed, so this runs on
+        a worker thread and the result comes back to the main loop)."""
+        def work():
+            try:
+                if on:
+                    entries.add_entry(g.d, APP_DIR)
+                else:
+                    entries.remove_entry(g.id)
+                ok = True
+            except OSError:
+                ok = False
+            GLib.idle_add(self.entry_done, g, on, ok)
+        threading.Thread(target=work, daemon=True).start()
+
+    def entry_done(self, g, on, ok):
+        if not ok:
+            self.toast(f'Could not write the app menu entry for {g.name}')
+            return False
+        (self.entry_ids.add if on else self.entry_ids.discard)(g.id)
+        for cell in self.cells.values():
+            if cell.game is g:
+                cell.badge.set_visible(on)
+        self.toast(f'{g.name} is now in the app menu' if on else f'{g.name} removed from the app menu')
+        return False
+
+    def toggle_entry_selected(self):
+        g = self.sel.get_selected_item()
+        if g:
+            self.set_entry(g, g.id not in self.entry_ids)
+
+    def sync_entries(self, games):
+        """After a catalogue load: keep our entries in step (titles, moved repo) and drop dead ones."""
+        if not self.entry_ids:
+            return
+        by_id = {g.id: g.d for g in games}
+
+        def work():
+            entries.sync(by_id, APP_DIR)
+            GLib.idle_add(self.entries_synced)
+        threading.Thread(target=work, daemon=True).start()
+
+    def entries_synced(self):
+        self.entry_ids = entries.installed_ids()
+        for cell in self.cells.values():
+            if cell.game is not None:
+                cell.badge.set_visible(cell.game.id in self.entry_ids)
+        return False
 
     # ---------- art ----------
     def art_path(self, g):
@@ -735,6 +799,34 @@ class Launcher(Adw.Application):
         g2.add(self.folder_row('Recordings folder', 'recordDir', f'{HOME}/Videos/JCloudPlay', dlg))
         g2.add(self.folder_row('Screenshots folder', 'screenshotDir', f'{HOME}/Pictures/JCloudPlay', dlg))
 
+        g4 = Adw.PreferencesGroup(title='App menu', description='Games listed here can be started from the system launcher. Ctrl+M toggles the selected game.')
+        page.add(g4)
+        menu_row = Adw.ActionRow(title='Game entries', subtitle=self.entries_text())
+        add_fav = Gtk.Button(label='Add favourites', valign=Gtk.Align.CENTER, tooltip_text='Add every favourite game')
+        rm_all = Gtk.Button(label='Remove all', valign=Gtk.Align.CENTER, tooltip_text='Remove every game entry made by JCloudPlay')
+
+        def on_add_fav(_b):
+            favs = [g for g in self.store if g.id in self.fav and g.id not in self.entry_ids]
+            for g in favs:
+                self.set_entry(g, True)
+            menu_row.set_subtitle(f'Adding {len(favs)} games...' if favs else 'No favourites to add')
+
+        def on_rm_all(_b):
+            for gid in list(self.entry_ids):
+                g = next((x for x in self.store if x.id == gid), None)
+                if g:
+                    self.set_entry(g, False)
+                else:
+                    entries.remove_entry(gid)
+                    self.entry_ids.discard(gid)
+            menu_row.set_subtitle('Removing...')
+
+        add_fav.connect('clicked', on_add_fav)
+        rm_all.connect('clicked', on_rm_all)
+        menu_row.add_suffix(add_fav)
+        menu_row.add_suffix(rm_all)
+        g4.add(menu_row)
+
         g3 = Adw.PreferencesGroup(title='Launcher')
         page.add(g3)
         cache_row = Adw.ActionRow(title='Cover art cache', subtitle=self.cache_size_text())
@@ -756,6 +848,10 @@ class Launcher(Adw.Application):
         g3.add(cache_row)
         self.settings_dlg = dlg
         dlg.present(self.win)
+
+    def entries_text(self):
+        n = len(self.entry_ids)
+        return f'{n} game{"" if n == 1 else "s"} in the app menu'
 
     def cache_size_text(self):
         try:
@@ -926,5 +1022,41 @@ class Launcher(Adw.Application):
         os.replace(tmp, STATE_FILE)
 
 
+def entries_cli(argv):
+    """No-window commands for the app menu entries. Returns an exit code, or None to open the launcher."""
+    flags = ('--add-entry', '--remove-entry', '--list-entries', '--refresh-entries')
+    cmd = next((a for a in argv[1:] if a in flags), None)
+    if cmd is None:
+        return None
+    games = {int(g['id']): g for g in (load_json(CATALOG, None) or {}).get('games', [])}
+    if cmd == '--list-entries':
+        for gid in sorted(entries.installed_ids()):
+            print(gid, games.get(gid, {}).get('name', '(not in the catalogue)'))
+        return 0
+    if cmd == '--refresh-entries':
+        dead = {gid for gid, g in games.items() if g.get('unavailable')}
+        rewritten, removed = entries.sync(games, APP_DIR, dead)
+        print(f'{rewritten} rewritten, {removed} removed')
+        return 0
+    try:
+        gid = int(argv[argv.index(cmd) + 1])
+    except (IndexError, ValueError):
+        print(f'usage: {cmd} <game id>', file=sys.stderr)
+        return 2
+    if cmd == '--remove-entry':
+        print('removed' if entries.remove_entry(gid) else 'there was no entry')
+        return 0
+    g = games.get(gid)
+    if g is None:
+        print(f'game {gid} is not in the catalogue', file=sys.stderr)
+        return 1
+    if g.get('unavailable'):
+        print(f'{g.get("name")} is not available on JioGames Cloud', file=sys.stderr)
+        return 1
+    print(entries.add_entry(g, APP_DIR))
+    return 0
+
+
 if __name__ == '__main__':
-    sys.exit(Launcher().run(sys.argv[:1]))
+    code = entries_cli(sys.argv)
+    sys.exit(Launcher().run(sys.argv[:1]) if code is None else code)
