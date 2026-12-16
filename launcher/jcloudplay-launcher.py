@@ -34,6 +34,7 @@ CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME', f'{HOME}/.cache'), 'jcloud
 CATALOG = os.environ.get('JCP_CATALOG', f'{CACHE}/catalog.json')
 FEATURED = os.environ.get('JCP_FEATURED', f'{CACHE}/featured.json')
 ART_DIR = f'{CACHE}/art'
+THUMB_DIR = f'{CACHE}/thumbs'   # small copies of the covers: decoding the 1280x720 originals is slow
 LOGS_DIR = f'{CACHE}/logs'
 KEEP_LOGS = 30
 ART_PX = 240          # decoded cover height in pixels (shown at about 176)
@@ -84,6 +85,7 @@ class Cell:
     def __init__(self, pic, label, sub, star):
         self.pic, self.label, self.sub, self.star = pic, label, sub, star
         self.game = None
+        self.pos = 0
         self.star_handler = None
 
 
@@ -102,12 +104,12 @@ class Launcher(Adw.Application):
         self.cells = {}
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.fetching = set()
-        self.decoding = set()
+        self.decoding = {}  # cover id -> best priority queued so far (lower is sooner)
         # Top of the list first: the grid builds many more cells than fit on screen, and the covers the
         # user can see must not wait behind the ones far below.
         self.decode_q = queue.PriorityQueue()
         self.decode_n = 0
-        for _ in range(2):
+        for _ in range(3):
             threading.Thread(target=self.decode_loop, daemon=True).start()
         self.tex_cache = OrderedDict()
         self.proc = None
@@ -231,7 +233,11 @@ class Launcher(Adw.Application):
         factory.connect('teardown', self.on_teardown)
         self.grid = Gtk.GridView(model=self.sel, factory=factory, min_columns=2, max_columns=10, single_click_activate=True)
         self.grid.connect('activate', self.on_activate)
-        scroll = Gtk.ScrolledWindow(child=self.grid, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll = self.scroll = Gtk.ScrolledWindow(child=self.grid, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.fill_pending = False
+        self.fill_retries = 0
+        for sig in ('value-changed', 'changed'):
+            scroll.get_vadjustment().connect(sig, lambda *_: self.schedule_fill())
 
         self.empty = Adw.StatusPage(icon_name='system-search-symbolic', title='No games found')
         self.loading = Adw.StatusPage(icon_name='folder-download-symbolic', title='Loading the game list',
@@ -466,7 +472,14 @@ class Launcher(Adw.Application):
         cell.star.set_active(g.id in self.fav)
         cell.star.set_icon_name('starred-symbolic' if g.id in self.fav else 'non-starred-symbolic')
         cell.star_handler = cell.star.connect('toggled', self.on_star, g)
-        self.show_art(cell)
+        # GTK binds far more cells than are on screen (321 of 1058 even for a bare GridView), so covers
+        # are only loaded for the ones in view; see fill_visible.
+        tex = self.tex_cache.get(g.id)
+        if tex is not None:
+            self.tex_cache.move_to_end(g.id)
+            cell.pic.set_paintable(tex)
+        else:
+            self.schedule_fill()
 
     def on_unbind(self, f, li):
         cell = self.cells.get(li)
@@ -506,7 +519,41 @@ class Launcher(Adw.Application):
     def art_path(self, g):
         return f'{ART_DIR}/{g.id}.webp'
 
-    def show_art(self, cell):
+    def schedule_fill(self, delay=120):
+        # One timer at most: a few passes a second while scrolling, never one per frame.
+        if not self.fill_pending:
+            self.fill_pending = True
+            GLib.timeout_add(delay, self.fill_visible)
+
+    def fill_visible(self):
+        """Load covers for the cells in view and a couple of rows around them, nearest first."""
+        self.fill_pending = False
+        adj = self.scroll.get_vadjustment()
+        margin = 450
+        # Cell bounds relative to the grid are viewport coordinates (0 is the top edge of what is shown).
+        lo, hi = -margin, adj.get_page_size() + margin
+        mid = adj.get_page_size() / 2
+        unplaced = False
+        for cell in list(self.cells.values()):
+            if cell.game is None or cell.pic.get_paintable() is not None:
+                continue
+            ok, b = cell.pic.compute_bounds(self.grid)
+            if not ok or b.get_width() <= 0:
+                unplaced = True  # not laid out yet: the top of the list is the best guess for what is shown
+                if cell.pos < 40:
+                    self.show_art(cell, cell.pos)
+                continue
+            y = b.get_y()
+            if y + b.get_height() >= lo and y <= hi:
+                self.show_art(cell, int(abs(y - mid)))
+        if unplaced and self.fill_retries < 20:  # cells not laid out yet, look again shortly
+            self.fill_retries += 1
+            self.schedule_fill(100)
+        else:
+            self.fill_retries = 0
+        return False
+
+    def show_art(self, cell, prio=0):
         g = cell.game
         tex = self.tex_cache.get(g.id)
         if tex is not None:
@@ -516,7 +563,7 @@ class Launcher(Adw.Application):
         cell.pic.set_paintable(None)
         path = self.art_path(g)
         if os.path.exists(path):
-            self.decode_art(g.id, path, getattr(cell, 'pos', 0))
+            self.decode_art(g.id, path, prio)
             return
         url = g.d.get('square') or g.d.get('banner')
         if url and g.id not in self.fetching:
@@ -526,9 +573,9 @@ class Launcher(Adw.Application):
     def decode_art(self, gid, path, pos=0):
         # Covers are 1280x720 files shown at about 176 px. Decoding them on the main thread blocked
         # startup for ~12 s, so decode and shrink on a worker thread and hand the result back.
-        if gid in self.decoding:
-            return
-        self.decoding.add(gid)
+        if self.decoding.get(gid, 1 << 30) <= pos:
+            return  # already queued at least as urgently
+        self.decoding[gid] = pos
         self.decode_n += 1
         self.decode_q.put((pos, self.decode_n, gid, path))
 
@@ -539,20 +586,38 @@ class Launcher(Adw.Application):
 
     def decode_worker(self, gid, path):
         pb = None
+        if gid in self.tex_cache:
+            GLib.idle_add(self.tex_ready, gid, None)  # a more urgent copy of this request already ran
+            return
         if not any(c.game is not None and c.game.id == gid for c in list(self.cells.values())):
             GLib.idle_add(self.tex_ready, gid, None)  # its cell is gone, do not spend time on it
             return
+        thumb = f'{THUMB_DIR}/{gid}.jpg'
         try:
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, ART_PX, True)
-        except GLib.Error:
+            if os.path.getmtime(thumb) >= os.path.getmtime(path):
+                pb = GdkPixbuf.Pixbuf.new_from_file(thumb)
+        except (OSError, GLib.Error):
+            pb = None
+        if pb is None:
             try:
-                os.remove(path)
-            except OSError:
-                pass
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, ART_PX, True)
+            except GLib.Error:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            if pb is not None:
+                try:
+                    os.makedirs(THUMB_DIR, exist_ok=True)
+                    tmp = thumb + '.part'
+                    pb.savev(tmp, 'jpeg', ['quality'], ['88'])
+                    os.replace(tmp, thumb)
+                except (OSError, GLib.Error):
+                    pass  # no thumbnail this time, the original still works
         GLib.idle_add(self.tex_ready, gid, pb)
 
     def tex_ready(self, gid, pb):
-        self.decoding.discard(gid)
+        self.decoding.pop(gid, None)
         if pb is None:
             return False
         tex = Gdk.Texture.new_for_pixbuf(pb)
@@ -672,11 +737,13 @@ class Launcher(Adw.Application):
         clear = Gtk.Button(label='Clear', valign=Gtk.Align.CENTER)
 
         def on_clear(_b):
-            for f in os.listdir(ART_DIR):
-                try:
-                    os.remove(f'{ART_DIR}/{f}')
-                except OSError:
-                    pass
+            for d in (ART_DIR, THUMB_DIR):
+                for f in (os.listdir(d) if os.path.isdir(d) else []):
+                    try:
+                        os.remove(f'{d}/{f}')
+                    except OSError:
+                        pass
+            self.tex_cache.clear()
             cache_row.set_subtitle(self.cache_size_text())
             self.toast('Cover cache cleared. Covers download again as you scroll.')
 
@@ -690,6 +757,8 @@ class Launcher(Adw.Application):
         try:
             files = os.listdir(ART_DIR)
             total = sum(os.path.getsize(f'{ART_DIR}/{f}') for f in files)
+            if os.path.isdir(THUMB_DIR):
+                total += sum(os.path.getsize(f'{THUMB_DIR}/{f}') for f in os.listdir(THUMB_DIR))
             return f'{len(files)} covers, {total / 1e6:.1f} MB'
         except OSError:
             return 'Empty'
