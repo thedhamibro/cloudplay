@@ -1,5 +1,4 @@
 import { ipcRenderer } from 'electron';
-import { settings } from './config';
 import { hudHost } from './hud';
 
 // 7. Recording (Ctrl+Shift+R). Records the live game MediaStream (video + audio) with
@@ -10,6 +9,8 @@ let recTick: ReturnType<typeof setInterval> | undefined;
 let recBadge: HTMLDivElement | null = null;
 let recFlashUntil = 0;
 let recSending: Promise<void> = Promise.resolve();
+let gpuRec = false; // recording through wf-recorder in the main process
+let stopCanvas: (() => void) | null = null;
 
 function findGameVideo(): HTMLVideoElement | null {
   const docs: Document[] = [document];
@@ -36,7 +37,7 @@ function findGameVideo(): HTMLVideoElement | null {
 }
 
 function renderRecBadge() {
-  const live = recorder !== null;
+  const live = recorder !== null || (gpuRec && Date.now() < recFlashUntil);
   const flashing = Date.now() < recFlashUntil;
   if (!live && !flashing) {
     if (recBadge) recBadge.remove();
@@ -68,10 +69,18 @@ function flashRecMessage(text: string) {
 }
 
 function stopRecording() {
+  if (gpuRec) {
+    gpuRec = false;
+    if (recTick) clearInterval(recTick);
+    void ipcRenderer.invoke('rec:gpu-stop').then(() => flashRecMessage('Recording saved'));
+    return;
+  }
   if (!recorder) return;
   const r = recorder;
   recorder = null;
   if (recTick) clearInterval(recTick);
+  if (stopCanvas) stopCanvas();
+  stopCanvas = null;
   try {
     if (r.state !== 'inactive') r.stop();
   } catch {
@@ -85,19 +94,57 @@ async function startRecording() {
     flashRecMessage('No live game video to record');
     return;
   }
-  const stream = video.srcObject as MediaStream;
+  const cfg = ipcRenderer.sendSync('jcp:settings') as { recordEngine?: string; recordHeight?: number; recordFps?: number; bitrateMbps: number };
+  const hint = (document.title || 'session').replace(/\s*[-|].*$/, '');
+  if (cfg.recordEngine !== 'software') {
+    const file: string | null = await ipcRenderer.invoke('rec:gpu-start', hint);
+    if (file) {
+      gpuRec = true;
+      recStartedAt = Date.now();
+      // The screen is what gets recorded, so show the badge only briefly: it would otherwise be in the video.
+      recFlashUntil = Date.now() + 3000;
+      renderRecBadge();
+      recTick = setInterval(renderRecBadge, 500);
+      setTimeout(() => {
+        if (recTick) clearInterval(recTick);
+        recBadge?.remove();
+        recBadge = null;
+      }, 3000);
+      console.log('JCloudPlay: GPU recording started -> ' + file);
+      return;
+    }
+    flashRecMessage('GPU recording unavailable, using the built-in recorder');
+  }
+  let stream = video.srcObject as MediaStream;
+  stopCanvas = null;
+  const wantH = cfg.recordHeight || 0;
+  const wantFps = cfg.recordFps || 0;
+  if ((wantH && wantH < video.videoHeight) || wantFps) {
+    // Scale or limit the frame rate by drawing the video onto a smaller canvas and recording that.
+    const h = wantH && wantH < video.videoHeight ? wantH : video.videoHeight;
+    const w = Math.round((video.videoWidth * h) / video.videoHeight / 2) * 2;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { alpha: false })!;
+    const fps = wantFps || 60;
+    const timer = setInterval(() => ctx.drawImage(video, 0, 0, w, h), Math.round(1000 / fps));
+    stopCanvas = () => clearInterval(timer);
+    const scaled = canvas.captureStream(fps);
+    stream.getAudioTracks().forEach((t) => scaled.addTrack(t));
+    stream = scaled;
+  }
   const mime = ['video/webm;codecs=h264,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find((m) => MediaRecorder.isTypeSupported(m));
   if (!mime) {
     flashRecMessage('Recording not supported here');
     return;
   }
-  const hint = (document.title || 'session').replace(/\s*[-|].*$/, '');
   const filePath: string | null = await ipcRenderer.invoke('rec:start', hint);
   if (!filePath) {
     flashRecMessage('Could not create the recording file');
     return;
   }
-  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: Math.round(settings.bitrateMbps * 1_000_000), audioBitsPerSecond: 128_000 });
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: Math.round(cfg.bitrateMbps * 1_000_000), audioBitsPerSecond: 128_000 });
   recSending = Promise.resolve();
   rec.ondataavailable = (ev: BlobEvent) => {
     // Chain the sends so chunks reach the file in order and the last one lands before stop.
@@ -113,7 +160,7 @@ async function startRecording() {
       flashRecMessage('Recording saved');
     });
   };
-  stream.getVideoTracks()[0]?.addEventListener('ended', stopRecording);
+  (video.srcObject as MediaStream).getVideoTracks()[0]?.addEventListener('ended', stopRecording);
   recorder = rec;
   recStartedAt = Date.now();
   rec.start(2000);
@@ -123,7 +170,7 @@ async function startRecording() {
 }
 
 export function toggleRecording() {
-  if (recorder) stopRecording();
+  if (recorder || gpuRec) stopRecording();
   else void startRecording();
 }
 

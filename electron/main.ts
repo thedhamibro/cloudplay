@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, powerSaveBlocker } from 'electron';
 import * as path from 'path';
 import { logger } from './logger';
 import { runCatalogExport } from './catalog';
+import { stopGpuRecording } from './gpurec';
 import { loadSettings } from './settings';
 import { registerSessionIpc } from './session';
 import { endSession, recoverPlaytime, startSession } from './playtime';
@@ -290,6 +291,7 @@ function createPortalWindow(targetUrl?: string) {
 }
 
 app.on('will-quit', () => {
+  void stopGpuRecording();
   endSession();
   setKeepAwake(false);
   logger.info('App shutting down.');

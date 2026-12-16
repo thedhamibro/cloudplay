@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { cacheDir, loadSettings } from './settings';
 import { logger } from './logger';
+import { gpuRecordingOn, startGpuRecording, stopGpuRecording } from './gpurec';
 
 // IPC handlers for what the game page asks the main process to do: trusted input for the
 // auto-skip, the settings read, and writing recordings and screenshots to disk.
@@ -88,6 +89,26 @@ export function registerSessionIpc(gameId: string | null): void {
       logger.error(`Could not start recording: ${err}`);
       return null;
     }
+  });
+
+  // GPU recording (wf-recorder). null tells the page to use the built-in recorder instead.
+  ipcMain.handle('rec:gpu-start', async (_event, hint: string) => {
+    try {
+      const s = loadSettings();
+      if (s.recordEngine !== 'gpu') return null;
+      const dir = s.recordDir || path.join(app.getPath('videos'), 'JCloudPlay');
+      fs.mkdirSync(dir, { recursive: true });
+      const safe = (gameNameForFiles(hint) || 'session').replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'session';
+      const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+      return await startGpuRecording({ file: path.join(dir, `${safe}-${stamp}.mkv`), bitrateMbps: s.bitrateMbps, height: s.recordHeight, fps: s.recordFps });
+    } catch (err) {
+      logger.error(`GPU recording failed: ${err}`);
+      return null;
+    }
+  });
+  ipcMain.handle('rec:gpu-stop', async () => {
+    await stopGpuRecording();
+    return !gpuRecordingOn();
   });
 
   ipcMain.handle('shot:save', (_event, hint: string, buf: Uint8Array) => {

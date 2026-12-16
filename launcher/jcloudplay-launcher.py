@@ -15,6 +15,7 @@ app menu entries (see entries.py).
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import queue
@@ -51,7 +52,7 @@ CONF_DIR = os.path.join(os.environ.get('XDG_CONFIG_HOME', f'{HOME}/.config'), 'j
 STATE_FILE = f'{CONF_DIR}/launcher.json'
 PLAYTIME_FILE = os.path.join(os.environ.get('JCP_PLAYTIME_DIR') or CONF_DIR, 'playtime.jsonl')
 SETTINGS_FILE = f'{CONF_DIR}/settings.json'
-DEFAULT_SETTINGS = {'autoSkip': True, 'hudOnStart': False, 'bitrateMbps': 8, 'recordDir': '', 'screenshotDir': '', 'lowLatency': False, 'fastLaunch': True}
+DEFAULT_SETTINGS = {'autoSkip': True, 'hudOnStart': False, 'bitrateMbps': 8, 'recordDir': '', 'screenshotDir': '', 'lowLatency': False, 'fastLaunch': True, 'recordEngine': 'gpu', 'recordHeight': 0, 'recordFps': 0}
 STALE_DAYS = 7
 EXTRA_ELECTRON_ARGS = os.environ.get('JCP_ELECTRON_ARGS', '').split()
 
@@ -894,6 +895,22 @@ class Launcher(Adw.Application):
 
         br.connect('notify::value', on_br)
         g2.add(br)
+        def choice_row(title, subtitle, key, labels, values, default):
+            row = Adw.ComboRow(title=title, subtitle=subtitle, model=Gtk.StringList.new(labels))
+            cur = st.get(key, default)
+            row.set_selected(values.index(cur) if cur in values else values.index(default))
+            row.connect('notify::selected', lambda r, _p: self.set_setting(key, values[r.get_selected()]))
+            return row
+
+        has_gpu = shutil.which('wf-recorder') is not None
+        g2.add(choice_row('Recording method',
+                          'GPU uses the graphics chip, so the game keeps running smoothly. It records the screen area of the game window and your system audio, so keep the window visible'
+                          if has_gpu else 'GPU recording needs wf-recorder (sudo pacman -S wf-recorder). Until then the built-in recorder is used',
+                          'recordEngine', ['GPU (wf-recorder)', 'Built-in (uses the CPU)'], ['gpu', 'software'], 'gpu'))
+        g2.add(choice_row('Recording resolution', 'Smaller means less work for the encoder and smaller files. Never above the stream size',
+                          'recordHeight', ['Same as the stream', '1080p', '720p', '540p', '480p'], [0, 1080, 720, 540, 480], 0))
+        g2.add(choice_row('Recording frame rate', 'Lower is lighter on the encoder',
+                          'recordFps', ['Same as the stream', '60 fps', '30 fps', '24 fps'], [0, 60, 30, 24], 0))
         g2.add(self.folder_row('Recordings folder', 'recordDir', f'{HOME}/Videos/JCloudPlay', dlg))
         g2.add(self.folder_row('Screenshots folder', 'screenshotDir', f'{HOME}/Pictures/JCloudPlay', dlg))
 
