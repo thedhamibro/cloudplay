@@ -276,7 +276,10 @@ class Launcher(Adw.Application):
     # ---------- catalog ----------
     def load_catalog(self):
         data = load_json(CATALOG, None)
-        games = [Game(g) for g in (data or {}).get('games', []) if g.get('active', True) and not g.get('comingSoon')]
+        # A listing with no cover art at all is a placeholder: Jio's own site says it cannot find the game
+        # (Cyberpunk 2077 is one), so there is nothing to launch.
+        games = [Game(g) for g in (data or {}).get('games', [])
+                 if g.get('active', True) and not g.get('comingSoon') and (g.get('banner') or g.get('square'))]
         self.fetched_at = (data or {}).get('fetchedAt', '')
         self.store.splice(0, self.store.get_n_items(), games)
         cats = sorted({g.d.get('category') for g in games if g.d.get('category')})
