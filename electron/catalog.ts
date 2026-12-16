@@ -43,6 +43,20 @@ const CATALOG_PAGE_SCRIPT = `(async () => {
     }
     offset += d.results.length;
   }
+  // Most games belong to one of the three streaming vendors. Anything else is either a one-off
+  // vendor or a dead listing (Cyberpunk 2077 and Warframe are: the site cannot find them and the
+  // details request fails). Ask the details API about those few, so they can be hidden.
+  const KNOWN = ['Blacknut', 'Gamestream SAS', 'Ubitus KK'];
+  for (const g of out) {
+    if (KNOWN.includes(g.partner)) continue;
+    try {
+      const r = await fetch('https://gajmeisoloab24.jio.com/api/v2/games/gameMaster/' + g.id + '/details/', { headers: { 'Access-Token': tok } });
+      if (r.status === 401 || r.status === 403 || r.status >= 500) continue;
+      if (!r.ok) { g.unavailable = true; continue; }
+      const d = await r.json();
+      if (!d.game || !d.game.lpurl) g.unavailable = true;
+    } catch (e) { /* network trouble: leave it visible */ }
+  }
   return { games: out, total: count };
 })()`;
 
