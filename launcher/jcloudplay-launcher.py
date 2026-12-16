@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""JCloudPlay launcher: a native GTK4 game picker for JioGamesCloud.
+
+Reads the catalog written by `electron . --export-catalog`, shows a searchable cover grid and
+starts the game window with `electron . --game <id>`. It never touches the stream itself.
+
+Keys: type to search, Enter launches the top result, Down moves into the grid, Enter launches the
+selected game, Ctrl+D favourite, Ctrl+R refresh catalog, Ctrl+1/2/3 All/Favourites/Recent,
+Escape clears the search.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+
+import gi
+
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk  # noqa: E402
+
+HOME = os.path.expanduser('~')
+# The repo root: the launcher lives in <root>/launcher, the Electron app in <root>.
+APP_DIR = os.environ.get('JCP_APP_DIR', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ELECTRON = f'{APP_DIR}/node_modules/electron/dist/electron'
+CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME', f'{HOME}/.cache'), 'jcloudplay')
+CATALOG = os.environ.get('JCP_CATALOG', f'{CACHE}/catalog.json')
+FEATURED = os.environ.get('JCP_FEATURED', f'{CACHE}/featured.json')
+ART_DIR = f'{CACHE}/art'
+LOGS_DIR = f'{CACHE}/logs'
+KEEP_LOGS = 30
+ART_PX = 240          # decoded cover height in pixels (shown at about 176)
+TEX_CACHE_MAX = 300   # decoded covers kept in memory
+CONF_DIR = os.path.join(os.environ.get('XDG_CONFIG_HOME', f'{HOME}/.config'), 'jcloudplay')
+STATE_FILE = f'{CONF_DIR}/launcher.json'
+SETTINGS_FILE = f'{CONF_DIR}/settings.json'
+DEFAULT_SETTINGS = {'autoSkip': True, 'hudOnStart': False, 'bitrateMbps': 8, 'recordDir': '', 'screenshotDir': '', 'lowLatency': False}
+STALE_DAYS = 7
+EXTRA_ELECTRON_ARGS = os.environ.get('JCP_ELECTRON_ARGS', '').split()
+
+CSS = b"""
+.jcp-card { padding: 6px; border-radius: 14px; }
+.jcp-art { border-radius: 10px; background: alpha(currentColor, 0.08); }
+.jcp-name { font-weight: 600; }
+.jcp-sub { opacity: 0.6; font-size: 0.85em; }
+gridview > child { border-radius: 14px; }
+.jcp-star { margin: 6px; }
+"""
+
+
+class Game(GObject.Object):
+    __gtype_name__ = 'JcpGame'
+
+    def __init__(self, d):
+        super().__init__()
+        self.d = d
+        self.id = int(d['id'])
+        self.name = d.get('name') or f'Game {self.id}'
+        self.search = ' '.join(
+            [self.name, d.get('category', ''), d.get('partner', ''), ' '.join(d.get('tags', []))]
+        ).casefold()
+
+    def tooltip(self):
+        d = self.d
+        bits = [self.name]
+        meta = ' · '.join(x for x in [d.get('category'), d.get('partner'), d.get('age')] if x)
+        if meta:
+            bits.append(meta)
+        if d.get('desc'):
+            bits.append(d['desc'])
+        return '\n'.join(bits)
+
+
+class Cell:
+    """Widgets and state for one visible grid cell."""
+
+    def __init__(self, pic, label, sub, star):
+        self.pic, self.label, self.sub, self.star = pic, label, sub, star
+        self.game = None
+        self.star_handler = None
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+class Launcher(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id='dev.sehajj.jcloudplay.launcher', flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.win = None
+        self.cells = {}
+        self.pool = ThreadPoolExecutor(max_workers=6)
+        self.fetching = set()
+        self.decoding = set()
+        self.decode_pool = ThreadPoolExecutor(max_workers=2)
+        self.tex_cache = OrderedDict()
+        self.proc = None
+        self.refreshing = False
+        state = load_json(STATE_FILE, {})
+        self.fav = set(state.get('favorites', []))
+        self.recent = list(state.get('recent', []))
+        self.mode = 'all'
+        self.sort = 'name'
+        self.category = ''
+        self.vendor = ''
+        self.query = ''
+        self.cats = []
+        self.vendors = []
+        self.rows = []      # site home page rows: [{'name', 'ids'}]
+        self.row = None     # selected row
+        self.settings = {**DEFAULT_SETTINGS, **{k: v for k, v in load_json(SETTINGS_FILE, {}).items() if k in DEFAULT_SETTINGS}}
+        os.makedirs(ART_DIR, exist_ok=True)
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        os.makedirs(CONF_DIR, exist_ok=True)
+
+    # ---------- UI ----------
+    def do_activate(self):
+        if self.win:
+            self.win.present()
+            return
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.win = win = Adw.ApplicationWindow(application=self, title='JCloudPlay', default_width=1180, default_height=800)
+        self.toasts = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+        self.toasts.set_child(tv)
+        win.set_content(self.toasts)
+
+        header = Adw.HeaderBar()
+        self.search = Gtk.SearchEntry(placeholder_text='Search games, genres, vendors', hexpand=False, width_chars=34)
+        self.search.set_key_capture_widget(win)
+        self.search.connect('search-changed', self.on_search)
+        self.search.connect('activate', self.on_search_enter)
+        self.search.connect('stop-search', self.on_stop_search)
+        kc = Gtk.EventControllerKey()
+        kc.connect('key-pressed', self.on_search_key)
+        self.search.add_controller(kc)
+        header.set_title_widget(self.search)
+
+        tabs = Gtk.Box(css_classes=['linked'])
+        self.tab_btns = {}
+        first = None
+        for key, label in (('all', 'All'), ('fav', 'Favourites'), ('recent', 'Recent')):
+            b = Gtk.ToggleButton(label=label)
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            b.connect('toggled', self.on_tab, key)
+            tabs.append(b)
+            self.tab_btns[key] = b
+        first.set_active(True)
+        header.pack_start(tabs)
+
+        self.spinner = Gtk.Spinner()
+        refresh = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Refresh catalog (Ctrl+R)')
+        refresh.connect('clicked', lambda *_: self.refresh_catalog(True))
+        self.refresh_btn = refresh
+        login = Gtk.Button(icon_name='avatar-default-symbolic', tooltip_text='Log in to JioGames Cloud')
+        login.connect('clicked', lambda *_: self.open_login())
+        header.pack_end(login)
+        logs_btn = Gtk.Button(icon_name='utilities-terminal-symbolic', tooltip_text='Logs (Ctrl+L)')
+        logs_btn.connect('clicked', lambda *_: self.show_logs())
+        header.pack_end(logs_btn)
+        menu = Gio.Menu()
+        menu.append('Settings', 'app.settings')
+        menu.append('Open recordings folder', 'app.open-rec')
+        menu.append('Open screenshots folder', 'app.open-shots')
+        menu.append('Open logs folder', 'app.open-logs')
+        header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', menu_model=menu, tooltip_text='More'))
+        sa = Gio.SimpleAction.new('settings', None)
+        sa.connect('activate', lambda *_: self.show_settings())
+        self.add_action(sa)
+        for name, path in (('open-rec', f'{HOME}/Videos/JCloudPlay'), ('open-shots', f'{HOME}/Pictures/JCloudPlay'),
+                           ('open-logs', LOGS_DIR)):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect('activate', lambda a, p, d=path: self.open_dir(d))
+            self.add_action(act)
+        header.pack_end(refresh)
+        header.pack_end(self.spinner)
+        tv.add_top_bar(header)
+
+        filters = Gtk.Box(spacing=8, margin_start=12, margin_end=12, margin_top=6, margin_bottom=6)
+        self.cat_dd = Gtk.DropDown.new_from_strings(['All categories'])
+        self.cat_dd.connect('notify::selected', self.on_cat)
+        self.ven_dd = Gtk.DropDown.new_from_strings(['All vendors'])
+        self.ven_dd.connect('notify::selected', self.on_vendor)
+        self.row_dd = Gtk.DropDown.new_from_strings(['All games'])
+        self.row_dd.set_tooltip_text('Lists from the Jio Games home page')
+        self.row_dd.connect('notify::selected', self.on_row)
+        self.sort_dd = Gtk.DropDown.new_from_strings(['A to Z', 'Newest first'])
+        self.sort_dd.connect('notify::selected', self.on_sort)
+        self.count = Gtk.Label(hexpand=True, halign=Gtk.Align.END, css_classes=['jcp-sub'])
+        filters.append(self.row_dd)
+        filters.append(self.cat_dd)
+        filters.append(self.ven_dd)
+        filters.append(self.sort_dd)
+        filters.append(self.count)
+        tv.add_top_bar(filters)
+
+        self.store = Gio.ListStore.new(Game)
+        self.filter = Gtk.CustomFilter.new(lambda item, *_: self.match(item), None)
+        self.fmodel = Gtk.FilterListModel(model=self.store, filter=self.filter)
+        self.sorter = Gtk.CustomSorter.new(self.compare, None)
+        self.smodel = Gtk.SortListModel(model=self.fmodel, sorter=self.sorter)
+        self.sel = Gtk.SingleSelection(model=self.smodel, autoselect=True)
+        self.fmodel.connect('items-changed', lambda *_: self.update_view())
+
+        factory = Gtk.SignalListItemFactory()
+        factory.connect('setup', self.on_setup)
+        factory.connect('bind', self.on_bind)
+        factory.connect('unbind', self.on_unbind)
+        factory.connect('teardown', self.on_teardown)
+        self.grid = Gtk.GridView(model=self.sel, factory=factory, min_columns=2, max_columns=10, single_click_activate=True)
+        self.grid.connect('activate', self.on_activate)
+        scroll = Gtk.ScrolledWindow(child=self.grid, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+        self.empty = Adw.StatusPage(icon_name='system-search-symbolic', title='No games found')
+        self.loading = Adw.StatusPage(icon_name='folder-download-symbolic', title='Loading the game list',
+                                      description='Fetching the catalog from JioGames Cloud. You need to be logged in once.')
+        self.stack = Gtk.Stack()
+        self.stack.add_named(scroll, 'grid')
+        self.stack.add_named(self.empty, 'empty')
+        self.stack.add_named(self.loading, 'loading')
+        tv.set_content(self.stack)
+
+        sc = Gtk.ShortcutController()
+        sc.set_scope(Gtk.ShortcutScope.GLOBAL)
+
+        def add_sc(trigger, fn):
+            sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(trigger),
+                                             Gtk.CallbackAction.new(lambda *_: (fn(), True)[1])))
+
+        add_sc('<Control>d', self.toggle_fav_selected)
+        add_sc('<Control>r', lambda: self.refresh_catalog(True))
+        add_sc('<Control>1', lambda: self.tab_btns['all'].set_active(True))
+        add_sc('<Control>2', lambda: self.tab_btns['fav'].set_active(True))
+        add_sc('<Control>3', lambda: self.tab_btns['recent'].set_active(True))
+        add_sc('<Control>l', self.show_logs)
+        add_sc('<Control>comma', self.show_settings)
+        add_sc('<Control>q', self.quit)
+        win.add_controller(sc)
+
+        win.present()
+        self.load_catalog()
+        self.grid.grab_focus()
+        if not os.path.exists(CATALOG):
+            self.refresh_catalog(False)
+        elif time.time() - os.path.getmtime(CATALOG) > STALE_DAYS * 86400:
+            self.refresh_catalog(False)
+
+    # ---------- catalog ----------
+    def load_catalog(self):
+        data = load_json(CATALOG, None)
+        games = [Game(g) for g in (data or {}).get('games', []) if g.get('active', True) and not g.get('comingSoon')]
+        self.fetched_at = (data or {}).get('fetchedAt', '')
+        self.store.splice(0, self.store.get_n_items(), games)
+        cats = sorted({g.d.get('category') for g in games if g.d.get('category')})
+        vens = sorted({g.d.get('partner') for g in games if g.d.get('partner')})
+        self.cats, self.vendors = cats, vens
+        self.cat_dd.set_model(Gtk.StringList.new(['All categories'] + cats))
+        self.ven_dd.set_model(Gtk.StringList.new(['All vendors'] + vens))
+        self.category = self.vendor = ''
+        known = {g.id for g in games}
+        rows = []
+        for r in (load_json(FEATURED, None) or {}).get('rows', []):
+            ids = [i for i in dict.fromkeys(r.get('ids', [])) if i in known]
+            if len(ids) >= 3 and r.get('name'):
+                rows.append({'name': r['name'], 'ids': ids})
+        self.rows, self.row = rows, None
+        self.row_dd.set_model(Gtk.StringList.new(['All games'] + [r['name'] for r in rows]))
+        self.row_dd.set_visible(bool(rows))
+        self.refilter()
+        self.update_view()
+
+    def refresh_catalog(self, announce):
+        if self.refreshing:
+            return
+        if not os.path.exists(ELECTRON):
+            self.toast('Electron is missing. Run npm install in ~/jcloudplay/src')
+            return
+        self.refreshing = True
+        self.spinner.start()
+        self.refresh_btn.set_sensitive(False)
+        before = getattr(self, 'fetched_at', '')
+        if announce:
+            self.toast('Refreshing the game list...')
+
+        def work():
+            try:
+                log = self.new_log('catalog')
+                rc = subprocess.run([ELECTRON, '.', '--ozone-platform=wayland', '--export-catalog'], cwd=APP_DIR,
+                                    stdout=log, stderr=log, timeout=150).returncode
+            except Exception:
+                rc = 1
+            GLib.idle_add(self.on_refreshed, rc, before, announce)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_refreshed(self, rc, before, announce):
+        self.refreshing = False
+        self.spinner.stop()
+        self.refresh_btn.set_sensitive(True)
+        data = load_json(CATALOG, None)
+        new_stamp = (data or {}).get('fetchedAt', '')
+        if rc == 2:
+            self.toast('Not logged in. Click the person icon to log in, then refresh.')
+        elif rc != 0:
+            self.toast('Could not refresh the game list')
+        elif new_stamp == before and before:
+            self.toast('Could not refresh. Is a game window open?')
+        else:
+            self.load_catalog()
+            if announce:
+                self.toast(f'Game list updated: {self.store.get_n_items()} games')
+        if self.store.get_n_items() == 0:
+            self.update_view()
+        return False
+
+    def open_login(self):
+        self.spawn(['--login'], 'login')
+        self.toast('Log in in the window that opens, then close it and press Refresh')
+
+    # ---------- filtering ----------
+    def match(self, g):
+        if self.mode == 'fav' and g.id not in self.fav:
+            return False
+        if self.mode == 'recent' and g.id not in self.recent:
+            return False
+        if self.row and g.id not in self.row['ids']:
+            return False
+        if self.category and g.d.get('category') != self.category:
+            return False
+        if self.vendor and g.d.get('partner') != self.vendor:
+            return False
+        if self.query:
+            return all(w in g.search for w in self.query.split())
+        return True
+
+    def compare(self, a, b, *_):
+        if self.mode == 'recent':
+            ia, ib = self.recent.index(a.id), self.recent.index(b.id)
+            return (ia > ib) - (ia < ib)
+        if self.row:
+            ia, ib = self.row['ids'].index(a.id), self.row['ids'].index(b.id)
+            return (ia > ib) - (ia < ib)
+        if self.sort == 'newest':
+            ra, rb = a.d.get('released', ''), b.d.get('released', '')
+            if ra != rb:
+                return -1 if ra > rb else 1
+        na, nb = a.name.casefold(), b.name.casefold()
+        return (na > nb) - (na < nb)
+
+    def refilter(self):
+        if not hasattr(self, 'sorter'):
+            return
+        self.filter.changed(Gtk.FilterChange.DIFFERENT)
+        self.sorter.changed(Gtk.SorterChange.DIFFERENT)
+
+    def update_view(self):
+        if not hasattr(self, 'stack'):
+            return
+        n = self.fmodel.get_n_items()
+        total = self.store.get_n_items()
+        self.count.set_text(f'{n} of {total} games' if total else '')
+        if total == 0:
+            self.stack.set_visible_child_name('loading')
+        elif n == 0:
+            self.empty.set_description({'fav': 'Star a game with Ctrl+D to see it here.',
+                                        'recent': 'Games you launch show up here.'}.get(self.mode, 'Try a different search or filter.'))
+            self.stack.set_visible_child_name('empty')
+        else:
+            self.stack.set_visible_child_name('grid')
+
+    def on_search(self, entry):
+        self.query = entry.get_text().strip().casefold()
+        self.refilter()
+
+    def on_search_enter(self, entry):
+        if self.smodel.get_n_items():
+            self.launch(self.smodel.get_item(0))
+
+    def on_stop_search(self, entry):
+        entry.set_text('')
+        self.grid.grab_focus()
+
+    def on_search_key(self, ctrl, keyval, keycode, state):
+        if keyval == Gdk.KEY_Down and self.smodel.get_n_items():
+            self.sel.set_selected(0)
+            self.grid.grab_focus()
+            return True
+        return False
+
+    def on_tab(self, btn, key):
+        if btn.get_active():
+            self.mode = key
+            self.refilter()
+            self.update_view()
+
+    def on_sort(self, dd, _p):
+        self.sort = 'name' if dd.get_selected() == 0 else 'newest'
+        self.refilter()
+
+    def open_dir(self, path):
+        os.makedirs(path, exist_ok=True)
+        subprocess.Popen(['xdg-open', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def on_cat(self, dd, _p):
+        i = dd.get_selected()
+        self.category = '' if i == 0 else self.cats[i - 1]
+        self.refilter()
+
+    def on_row(self, dd, _p):
+        i = dd.get_selected()
+        self.row = None if i == 0 or i > len(self.rows) else self.rows[i - 1]
+        self.refilter()
+
+    def on_vendor(self, dd, _p):
+        i = dd.get_selected()
+        self.vendor = '' if i == 0 else self.vendors[i - 1]
+        self.refilter()
+
+    # ---------- cells ----------
+    def on_setup(self, f, li):
+        pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True, css_classes=['jcp-art'])
+        pic.set_size_request(176, 176)
+        star = Gtk.ToggleButton(icon_name='non-starred-symbolic', halign=Gtk.Align.END, valign=Gtk.Align.START,
+                                css_classes=['circular', 'osd', 'jcp-star'], tooltip_text='Favourite (Ctrl+D)', focusable=False)
+        ov = Gtk.Overlay(child=pic)
+        ov.add_overlay(star)
+        label = Gtk.Label(xalign=0, ellipsize=3, max_width_chars=18, css_classes=['jcp-name'])
+        sub = Gtk.Label(xalign=0, ellipsize=3, max_width_chars=22, css_classes=['jcp-sub'])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, css_classes=['jcp-card'])
+        box.append(ov)
+        box.append(label)
+        box.append(sub)
+        li.set_child(box)
+        self.cells[li] = Cell(pic, label, sub, star)
+
+    def on_bind(self, f, li):
+        cell = self.cells[li]
+        g = li.get_item()
+        cell.game = g
+        cell.label.set_text(g.name)
+        cell.sub.set_text(' · '.join(x for x in [g.d.get('category'), g.d.get('partner')] if x))
+        cell.pic.get_parent().get_parent().set_tooltip_text(g.tooltip())
+        cell.star.set_active(g.id in self.fav)
+        cell.star.set_icon_name('starred-symbolic' if g.id in self.fav else 'non-starred-symbolic')
+        cell.star_handler = cell.star.connect('toggled', self.on_star, g)
+        self.show_art(cell)
+
+    def on_unbind(self, f, li):
+        cell = self.cells.get(li)
+        if cell:
+            if cell.star_handler:
+                cell.star.disconnect(cell.star_handler)
+                cell.star_handler = None
+            cell.pic.set_paintable(None)
+            cell.game = None
+
+    def on_teardown(self, f, li):
+        self.cells.pop(li, None)
+
+    def on_star(self, btn, g):
+        self.set_fav(g, btn.get_active())
+
+    def set_fav(self, g, on):
+        (self.fav.add if on else self.fav.discard)(g.id)
+        self.save_state()
+        for cell in self.cells.values():
+            if cell.game is g:
+                cell.star.set_icon_name('starred-symbolic' if on else 'non-starred-symbolic')
+        if self.mode == 'fav':
+            self.refilter()
+
+    def toggle_fav_selected(self):
+        g = self.sel.get_selected_item()
+        if g:
+            self.set_fav(g, g.id not in self.fav)
+            for cell in self.cells.values():
+                if cell.game is g:
+                    cell.star.handler_block(cell.star_handler)
+                    cell.star.set_active(g.id in self.fav)
+                    cell.star.handler_unblock(cell.star_handler)
+
+    # ---------- art ----------
+    def art_path(self, g):
+        return f'{ART_DIR}/{g.id}.webp'
+
+    def show_art(self, cell):
+        g = cell.game
+        tex = self.tex_cache.get(g.id)
+        if tex is not None:
+            self.tex_cache.move_to_end(g.id)
+            cell.pic.set_paintable(tex)
+            return
+        cell.pic.set_paintable(None)
+        path = self.art_path(g)
+        if os.path.exists(path):
+            self.decode_art(g.id, path)
+            return
+        url = g.d.get('square') or g.d.get('banner')
+        if url and g.id not in self.fetching:
+            self.fetching.add(g.id)
+            self.pool.submit(self.download, g.id, url, path)
+
+    def decode_art(self, gid, path):
+        # Covers are 1280x720 files shown at about 176 px. Decoding them on the main thread blocked
+        # startup for ~12 s, so decode and shrink on a worker thread and hand the result back.
+        if gid in self.decoding:
+            return
+        self.decoding.add(gid)
+        self.decode_pool.submit(self.decode_worker, gid, path)
+
+    def decode_worker(self, gid, path):
+        pb = None
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, ART_PX, True)
+        except GLib.Error:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        GLib.idle_add(self.tex_ready, gid, pb)
+
+    def tex_ready(self, gid, pb):
+        self.decoding.discard(gid)
+        if pb is None:
+            return False
+        tex = Gdk.Texture.new_for_pixbuf(pb)
+        self.tex_cache[gid] = tex
+        while len(self.tex_cache) > TEX_CACHE_MAX:
+            self.tex_cache.popitem(last=False)
+        for cell in self.cells.values():
+            if cell.game is not None and cell.game.id == gid:
+                cell.pic.set_paintable(tex)
+        return False
+
+    def download(self, gid, url, path):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'JCloudPlay-launcher'})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = r.read()
+            tmp = path + '.part'
+            with open(tmp, 'wb') as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+        GLib.idle_add(self.art_ready, gid)
+
+    def art_ready(self, gid):
+        self.fetching.discard(gid)
+        path = f'{ART_DIR}/{gid}.webp'
+        if os.path.exists(path):
+            self.decode_art(gid, path)
+        return False
+
+    # ---------- launching ----------
+    def on_activate(self, grid, pos):
+        self.launch(self.smodel.get_item(pos))
+
+    def launch_id(self, gid):
+        for i in range(self.store.get_n_items()):
+            g = self.store.get_item(i)
+            if g.id == gid:
+                self.launch(g)
+                return
+        self.toast(f'Game {gid} not in the catalog')
+
+    def spawn(self, args, tag='app'):
+        if not os.path.exists(ELECTRON):
+            self.toast('Electron is missing. Run npm install in ~/jcloudplay/src')
+            return None
+        log = self.new_log(tag)
+        return subprocess.Popen([ELECTRON, '.', '--ozone-platform=wayland', *EXTRA_ELECTRON_ARGS, *args], cwd=APP_DIR,
+                                stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+
+    def launch(self, g):
+        if self.spawn(['--game', str(g.id)], f'game-{g.id}') is None:
+            return
+        self.recent = [g.id] + [x for x in self.recent if x != g.id]
+        self.recent = self.recent[:30]
+        self.save_state()
+        if self.mode == 'recent':
+            self.refilter()
+        self.toast(f'Launching {g.name}...')
+
+    # ---------- settings ----------
+    def save_settings(self):
+        tmp = SETTINGS_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(self.settings, f, indent=1)
+        os.replace(tmp, SETTINGS_FILE)
+
+    def show_settings(self):
+        st = self.settings
+        dlg = Adw.PreferencesDialog(title='Settings')
+        page = Adw.PreferencesPage()
+        dlg.add(page)
+
+        g1 = Adw.PreferencesGroup(title='In the game window', description='Applies the next time a game starts.')
+        page.add(g1)
+        skip = Adw.SwitchRow(title='Skip start screens automatically',
+                             subtitle='Presses Enter Fullscreen, "press any key" and the green Play button for you')
+        skip.set_active(bool(st['autoSkip']))
+        skip.connect('notify::active', lambda r, _p: self.set_setting('autoSkip', r.get_active()))
+        g1.add(skip)
+        hud = Adw.SwitchRow(title='Show the stats HUD when the stream starts',
+                            subtitle='You can always toggle it in game with Ctrl+Shift+O')
+        hud.set_active(bool(st['hudOnStart']))
+        hud.connect('notify::active', lambda r, _p: self.set_setting('hudOnStart', r.get_active()))
+        g1.add(hud)
+        low = Adw.SwitchRow(title='Low latency playout',
+                            subtitle='Plays frames as soon as they arrive. Less delay, but a shaky connection will stutter')
+        low.set_active(bool(st.get('lowLatency', False)))
+        low.connect('notify::active', lambda r, _p: self.set_setting('lowLatency', r.get_active()))
+        g1.add(low)
+
+        g2 = Adw.PreferencesGroup(title='Recording and screenshots',
+                                  description='In game: Ctrl+Shift+R records, Ctrl+Shift+P takes a screenshot.')
+        page.add(g2)
+        adj = Gtk.Adjustment(value=float(st['bitrateMbps']), lower=1, upper=40, step_increment=1, page_increment=4)
+        br = Adw.SpinRow(title='Recording bitrate (Mbps)', adjustment=adj)
+
+        def size_hint(row):
+            gb = row.get_value() * 3600 / 8 / 1000
+            row.set_subtitle(f'About {gb:.1f} GB per hour of video. The stream itself is around 7 Mbps.')
+
+        size_hint(br)
+
+        def on_br(row, _p):
+            size_hint(row)
+            self.set_setting('bitrateMbps', row.get_value())
+
+        br.connect('notify::value', on_br)
+        g2.add(br)
+        g2.add(self.folder_row('Recordings folder', 'recordDir', f'{HOME}/Videos/JCloudPlay', dlg))
+        g2.add(self.folder_row('Screenshots folder', 'screenshotDir', f'{HOME}/Pictures/JCloudPlay', dlg))
+
+        g3 = Adw.PreferencesGroup(title='Launcher')
+        page.add(g3)
+        cache_row = Adw.ActionRow(title='Cover art cache', subtitle=self.cache_size_text())
+        clear = Gtk.Button(label='Clear', valign=Gtk.Align.CENTER)
+
+        def on_clear(_b):
+            for f in os.listdir(ART_DIR):
+                try:
+                    os.remove(f'{ART_DIR}/{f}')
+                except OSError:
+                    pass
+            cache_row.set_subtitle(self.cache_size_text())
+            self.toast('Cover cache cleared. Covers download again as you scroll.')
+
+        clear.connect('clicked', on_clear)
+        cache_row.add_suffix(clear)
+        g3.add(cache_row)
+        self.settings_dlg = dlg
+        dlg.present(self.win)
+
+    def cache_size_text(self):
+        try:
+            files = os.listdir(ART_DIR)
+            total = sum(os.path.getsize(f'{ART_DIR}/{f}') for f in files)
+            return f'{len(files)} covers, {total / 1e6:.1f} MB'
+        except OSError:
+            return 'Empty'
+
+    def folder_row(self, title, key, default, parent):
+        row = Adw.EntryRow(title=f'{title} (blank = {default.replace(HOME, "~")})', show_apply_button=True)
+        row.set_text(self.settings[key])
+        row.connect('apply', lambda r: self.set_setting(key, r.get_text().strip()))
+        pick = Gtk.Button(icon_name='folder-open-symbolic', valign=Gtk.Align.CENTER, css_classes=['flat'],
+                          tooltip_text='Choose a folder')
+
+        def chosen(dialog, res):
+            try:
+                folder = dialog.select_folder_finish(res)
+            except GLib.Error:
+                return
+            if folder and folder.get_path():
+                row.set_text(folder.get_path())
+                self.set_setting(key, folder.get_path())
+
+        def on_pick(_b):
+            fd = Gtk.FileDialog(title=title)
+            fd.select_folder(self.win, None, chosen)
+
+        pick.connect('clicked', on_pick)
+        row.add_suffix(pick)
+        return row
+
+    def set_setting(self, key, value):
+        self.settings[key] = value
+        self.save_settings()
+
+    # ---------- logs ----------
+    def new_log(self, tag):
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        path = f'{LOGS_DIR}/{stamp}-{tag}.log'
+        f = open(path, 'ab')
+        files = sorted(os.listdir(LOGS_DIR))
+        for old in files[:-KEEP_LOGS]:
+            try:
+                os.remove(f'{LOGS_DIR}/{old}')
+            except OSError:
+                pass
+        return f
+
+    def log_label(self, fname):
+        tag = fname[:-4].split('-', 2)[2]
+        day = time.strftime('%d %b', time.strptime(fname[:8], '%Y%m%d'))
+        hm = f'{fname[9:11]}:{fname[11:13]}:{fname[13:15]}'
+        if tag.startswith('game-'):
+            gid = tag[5:]
+            name = next((self.store.get_item(i).name for i in range(self.store.get_n_items())
+                         if str(self.store.get_item(i).id) == gid), f'game {gid}')
+            what = name
+        else:
+            what = {'login': 'Login window', 'catalog': 'Catalog refresh'}.get(tag, tag)
+        return f'{day} {hm}  {what}'
+
+    def show_logs(self):
+        if getattr(self, 'logwin', None):
+            self.logwin.present()
+            return
+        def list_logs():
+            return sorted((f for f in os.listdir(LOGS_DIR) if f.endswith('.log')), reverse=True)
+
+        files = list_logs()
+        w = self.logwin = Adw.Window(title='Logs', transient_for=self.win, default_width=980, default_height=620)
+        w.connect('close-request', lambda *_: (setattr(self, 'logwin', None), False)[1])
+        tv = Adw.ToolbarView()
+        w.set_content(tv)
+        hb = Adw.HeaderBar()
+        tv.add_top_bar(hb)
+        names = [self.log_label(f) for f in files] or ['No logs yet']
+        dd = Gtk.DropDown.new_from_strings(names)
+        hb.set_title_widget(dd)
+        errs = Gtk.ToggleButton(label='Errors only', tooltip_text='Show only errors and warnings')
+        copy = Gtk.Button(icon_name='edit-copy-symbolic', tooltip_text='Copy the shown text')
+        folder = Gtk.Button(icon_name='folder-open-symbolic', tooltip_text='Open logs folder')
+        hb.pack_start(errs)
+        hb.pack_end(folder)
+        hb.pack_end(copy)
+        view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                            top_margin=8, bottom_margin=8, left_margin=10, right_margin=10)
+        sw = Gtk.ScrolledWindow(child=view, vexpand=True)
+        tv.set_content(sw)
+        st = {'file': files[0] if files else None, 'size': -1, 'errs': False, 'files': files}
+
+        def rescan():
+            new = list_logs()
+            if new == st['files']:
+                return False
+            was_newest = (not st['files']) or st['file'] == st['files'][0]
+            st['files'] = new
+            dd.handler_block(dd_id)
+            dd.set_model(Gtk.StringList.new([self.log_label(f) for f in new] or ['No logs yet']))
+            if new:
+                keep = 0 if was_newest else (new.index(st['file']) if st['file'] in new else 0)
+                dd.set_selected(keep)
+                st['file'] = new[keep]
+            dd.handler_unblock(dd_id)
+            return True
+
+        def render(force=False):
+            if rescan():
+                force = True
+            if not st['file']:
+                return True
+            path = f"{LOGS_DIR}/{st['file']}"
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                return True
+            if size == st['size'] and not force:
+                return True
+            st['size'] = size
+            with open(path, errors='replace') as fh:
+                text = fh.read()[-400000:]
+            if st['errs']:
+                keys = ('[error]', '[warn', 'error', 'uncaught', 'failed', 'exception')
+                text = '\n'.join(ln for ln in text.splitlines() if any(k in ln.lower() for k in keys))
+            adj = sw.get_vadjustment()
+            at_bottom = adj.get_value() >= adj.get_upper() - adj.get_page_size() - 40
+            view.get_buffer().set_text(text)
+            if at_bottom or force:
+                GLib.idle_add(lambda: adj.set_value(adj.get_upper()) and False)
+            return True
+
+        def pick(*_):
+            i = dd.get_selected()
+            if st['files'] and i < len(st['files']):
+                st['file'] = st['files'][i]
+                render(True)
+
+        def toggle(b):
+            st['errs'] = b.get_active()
+            render(True)
+
+        def do_copy(*_):
+            buf = view.get_buffer()
+            txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            Gdk.Display.get_default().get_clipboard().set(txt)
+            self.toast('Log copied')
+
+        dd_id = dd.connect('notify::selected', pick)
+        errs.connect('toggled', toggle)
+        copy.connect('clicked', do_copy)
+        folder.connect('clicked', lambda *_: self.open_dir(LOGS_DIR))
+        tid = GLib.timeout_add(1000, render)
+        w.connect('destroy', lambda *_: GLib.source_remove(tid) if GLib.MainContext.default().find_source_by_id(tid) else None)
+        render(True)
+        w.present()
+
+    # ---------- misc ----------
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=4))
+
+    def save_state(self):
+        tmp = STATE_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump({'favorites': sorted(self.fav), 'recent': self.recent}, f)
+        os.replace(tmp, STATE_FILE)
+
+
+if __name__ == '__main__':
+    sys.exit(Launcher().run(sys.argv[:1]))

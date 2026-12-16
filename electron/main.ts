@@ -1,0 +1,186 @@
+import { app, BrowserWindow, ipcMain, powerSaveBlocker } from 'electron';
+import * as path from 'path';
+import { logger } from './logger';
+import { runCatalogExport } from './catalog';
+import { registerSessionIpc } from './session';
+
+let portalWindow: BrowserWindow | null = null;
+let displayBlockerId: number | null = null;
+
+// Direct launch: `--game <id>` (or `--game=<id>`) skips the launcher window and boots straight
+// into that game. The id is the game_id used by cloudplay.jiogames.com/game-details.
+function parseGameId(argv: string[]): string | null {
+  for (let i = 0; i < argv.length; i++) {
+    const m = /^--game=(.*)$/.exec(argv[i]);
+    const v = m ? m[1] : argv[i] === '--game' ? argv[i + 1] : undefined;
+    if (v !== undefined) return /^\d{1,9}$/.test(v) ? v : null;
+  }
+  return null;
+}
+
+const directGameId = parseGameId(process.argv);
+const exportCatalog = process.argv.includes('--export-catalog');
+const directLaunch = process.argv.some((a) => a === '--game' || a.startsWith('--game='));
+
+
+function launchGame(id: string) {
+  logger.info(`Direct launch: game ${id}`);
+  createPortalWindow(`https://cloudplay.jiogames.com/game-details?game_id=${id}`);
+  const wc = portalWindow?.webContents;
+  if (!wc) return;
+  // Press Play Now once the game page has rendered. Runs once per launch; if the user is not
+  // logged in the button never appears and this gives up after ~40s (log in manually instead).
+  const startedAt = Date.now();
+  let pressed = false;
+  const tryPress = async () => {
+    if (pressed || wc.isDestroyed() || Date.now() - startedAt > 40000) return;
+    try {
+      const url = wc.getURL();
+      if (url.includes(`game_id=${id}`)) {
+        const ok = await wc.executeJavaScript(
+          `(() => { const b = [...document.querySelectorAll('button')].find((x) => x.innerText.trim() === 'Play Now'); if (!b) return false; b.click(); return true; })()`,
+        );
+        if (ok) {
+          pressed = true;
+          logger.info(`Direct launch: pressed Play Now for game ${id}`);
+          return;
+        }
+      }
+    } catch (err) {
+      /* page navigating, retry */
+    }
+    setTimeout(tryPress, 700);
+  };
+  setTimeout(tryPress, 1500);
+}
+
+
+// Single instance. A second launch with --game retargets the open window instead of starting another.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', (_event, argv) => {
+    const id = parseGameId(argv);
+    if (id) launchGame(id);
+    else portalWindow?.focus();
+  });
+
+  // Only gather WebRTC candidates on the default-route interface. Without this Chromium also probes
+  // every other interface (Tailscale, Docker, VPNs), which can delay the connection and can pick a
+  // slower path. Set JCP_ALL_INTERFACES=1 to turn it off.
+  if (!process.env.JCP_ALL_INTERFACES) {
+    app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'default_public_interface_only');
+  }
+
+  app.on('ready', () => {
+    registerSessionIpc(directGameId);
+    // The game page reports when a stream is live: keep the screen awake while it is.
+    ipcMain.on('window:toggle-fullscreen', () => portalWindow?.setFullScreen(!portalWindow.isFullScreen()));
+    ipcMain.on('game:live', (_event, live: boolean) => setKeepAwake(live));
+
+    logger.info('Electron Main process ready.');
+    if (exportCatalog) {
+      void runCatalogExport(process.argv).then((code) => app.exit(code));
+    } else if (directLaunch) {
+      if (directGameId) {
+        launchGame(directGameId);
+      } else {
+        logger.error('Invalid --game value (expected a numeric game id)');
+        app.quit();
+      }
+    } else {
+      // --login, or no arguments: the plain portal, so you can log in (the session is kept).
+      createPortalWindow();
+    }
+  });
+}
+
+function setKeepAwake(on: boolean) {
+  if (on && displayBlockerId === null) {
+    displayBlockerId = powerSaveBlocker.start('prevent-display-sleep');
+    logger.info('Stream live: keeping the screen awake.');
+  } else if (!on && displayBlockerId !== null) {
+    powerSaveBlocker.stop(displayBlockerId);
+    displayBlockerId = null;
+  }
+}
+
+function createPortalWindow(targetUrl?: string) {
+  if (portalWindow && !portalWindow.webContents.isDestroyed()) {
+    if (targetUrl) {
+      portalWindow.loadURL(targetUrl);
+    }
+    portalWindow.focus();
+    return;
+  }
+
+  const preloadPath = path.join(__dirname, 'preload', 'index.js');
+  logger.info(`Launching Portal Window with preload: ${preloadPath}`);
+
+  portalWindow = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    title: 'JCloudPlay - JioGames Cloud',
+    autoHideMenuBar: true,
+    backgroundColor: '#05070f',
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      preload: preloadPath,
+      nodeIntegrationInSubFrames: true, // Enable preload in sub-frames to capture iframe WebRTC streams
+      sandbox: false, // Disable sandbox to allow preload script CommonJS require() to function
+    },
+  });
+
+  // Bypass Content Security Policy (CSP) headers to allow telemetry scripts to execute in the guest context
+  portalWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+    const responseHeaders = { ...details.responseHeaders };
+    Object.keys(responseHeaders).forEach((header) => {
+      if (header.toLowerCase() === 'content-security-policy') {
+        delete responseHeaders[header];
+      }
+    });
+    callback({ cancel: false, responseHeaders });
+  });
+
+  // Redirect console messages from guest website directly to main electron logs
+  portalWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {
+    logger.info(`[Portal Console] [Level ${level}] ${message} (Source: ${sourceId}:${line})`);
+  });
+
+  // Intercept gameplay window.open requests and load them in the same window
+  portalWindow.webContents.setWindowOpenHandler(({ url }) => {
+    logger.info(`Redirecting game session window launch inside same portal window: ${url}`);
+    portalWindow?.loadURL(url);
+    return { action: 'deny' };
+  });
+
+  // Disable visual zooming on the portal window
+  portalWindow.webContents.setVisualZoomLevelLimits(1, 1);
+  portalWindow.webContents.on('did-finish-load', () => {
+    portalWindow?.webContents.setZoomFactor(1.0);
+  });
+
+  portalWindow.loadURL(targetUrl || 'https://cloudplay.jiogames.com/');
+
+  // Force close developer tools immediately if opened
+  portalWindow.webContents.on('devtools-opened', () => {
+    portalWindow?.webContents.closeDevTools();
+  });
+
+  portalWindow.once('ready-to-show', () => {
+    portalWindow?.show();
+    portalWindow?.maximize();
+  });
+
+  portalWindow.on('closed', () => {
+    portalWindow = null;
+  });
+}
+
+app.on('will-quit', () => {
+  setKeepAwake(false);
+  logger.info('App shutting down.');
+});
+
+app.on('window-all-closed', () => app.quit());
