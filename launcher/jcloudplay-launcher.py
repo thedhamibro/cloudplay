@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import queue
 import threading
 import time
 import urllib.request
@@ -102,7 +103,12 @@ class Launcher(Adw.Application):
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.fetching = set()
         self.decoding = set()
-        self.decode_pool = ThreadPoolExecutor(max_workers=2)
+        # Top of the list first: the grid builds many more cells than fit on screen, and the covers the
+        # user can see must not wait behind the ones far below.
+        self.decode_q = queue.PriorityQueue()
+        self.decode_n = 0
+        for _ in range(2):
+            threading.Thread(target=self.decode_loop, daemon=True).start()
         self.tex_cache = OrderedDict()
         self.proc = None
         self.refreshing = False
@@ -453,6 +459,7 @@ class Launcher(Adw.Application):
         cell = self.cells[li]
         g = li.get_item()
         cell.game = g
+        cell.pos = li.get_position()
         cell.label.set_text(g.name)
         cell.sub.set_text(' · '.join(x for x in [g.d.get('category'), g.d.get('partner')] if x))
         cell.pic.get_parent().get_parent().set_tooltip_text(g.tooltip())
@@ -509,23 +516,32 @@ class Launcher(Adw.Application):
         cell.pic.set_paintable(None)
         path = self.art_path(g)
         if os.path.exists(path):
-            self.decode_art(g.id, path)
+            self.decode_art(g.id, path, getattr(cell, 'pos', 0))
             return
         url = g.d.get('square') or g.d.get('banner')
         if url and g.id not in self.fetching:
             self.fetching.add(g.id)
             self.pool.submit(self.download, g.id, url, path)
 
-    def decode_art(self, gid, path):
+    def decode_art(self, gid, path, pos=0):
         # Covers are 1280x720 files shown at about 176 px. Decoding them on the main thread blocked
         # startup for ~12 s, so decode and shrink on a worker thread and hand the result back.
         if gid in self.decoding:
             return
         self.decoding.add(gid)
-        self.decode_pool.submit(self.decode_worker, gid, path)
+        self.decode_n += 1
+        self.decode_q.put((pos, self.decode_n, gid, path))
+
+    def decode_loop(self):
+        while True:
+            _pos, _n, gid, path = self.decode_q.get()
+            self.decode_worker(gid, path)
 
     def decode_worker(self, gid, path):
         pb = None
+        if not any(c.game is not None and c.game.id == gid for c in list(self.cells.values())):
+            GLib.idle_add(self.tex_ready, gid, None)  # its cell is gone, do not spend time on it
+            return
         try:
             pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, ART_PX, True)
         except GLib.Error:
