@@ -23,8 +23,87 @@ const exportCatalog = process.argv.includes('--export-catalog');
 const directLaunch = process.argv.some((a) => a === '--game' || a.startsWith('--game='));
 
 
+// What the Play button on the site does is purely client side: it stores the game in localStorage and
+// opens /gameplay, which builds the vendor stream from those keys. So we do the same without ever
+// rendering the game page. checks.json is a tiny same-origin file, just somewhere to reach the
+// site's localStorage and token. Set JCP_SLOW_LAUNCH=1 to use the old route through the game page.
+const FAST_LAUNCH_SCRIPT = (id: string) => `(async () => {
+  let tok = localStorage.getItem('jioGamesToken');
+  try { const p = JSON.parse(tok); if (typeof p === 'string') tok = p; } catch (e) {}
+  if (!tok) return { ok: false, why: 'not logged in' };
+  const r = await fetch('https://gajmeisoloab24.jio.com/api/v2/games/gameMaster/${id}/details/', { headers: { 'Access-Token': tok } });
+  if (!r.ok) return { ok: false, why: 'details request ' + r.status };
+  const g = (await r.json()).game;
+  if (!g || !g.lpurl) return { ok: false, why: 'game has no play url' };
+  localStorage.setItem('latestGameName', g.lpurl);
+  localStorage.setItem('latestSession', '');
+  localStorage.removeItem('vendor_name');
+  localStorage.removeItem('vendor_game_id');
+  localStorage.setItem('latestGameId', String(g.id));
+  localStorage.setItem('latestGameTitle', g.nm || '');
+  return { ok: true, title: g.nm, host: new URL(g.lpurl).host };
+})()`;
+
+async function fastLaunch(id: string): Promise<boolean> {
+  createPortalWindow('https://cloudplay.jiogames.com/checks.json');
+  const wc = portalWindow?.webContents;
+  if (!wc) return false;
+  try {
+    if (wc.isLoading()) await new Promise<void>((resolve) => wc.once('did-finish-load', () => resolve()));
+    const res = (await wc.executeJavaScript(FAST_LAUNCH_SCRIPT(id))) as { ok: boolean; why?: string; title?: string; host?: string };
+    if (!res.ok) {
+      logger.warn(`Fast launch not possible (${res.why}), using the game page instead.`);
+      return false;
+    }
+    logger.info(`Fast launch: ${res.title} (${res.host}), going straight to the stream page.`);
+    void wc.loadURL('https://cloudplay.jiogames.com/gameplay');
+    enterFullscreenWhenAsked(wc);
+    return true;
+  } catch (err) {
+    logger.warn(`Fast launch failed (${err}), using the game page instead.`);
+    return false;
+  }
+}
+
+// The stream page refuses to start until the page is fullscreen, and shows an "Enter Fullscreen"
+// dialog for it. Browsers only allow fullscreen after a click, but executeJavaScript can run code
+// as if it came from a user gesture, so request it ourselves as soon as the dialog appears.
+function enterFullscreenWhenAsked(wc: Electron.WebContents) {
+  const startedAt = Date.now();
+  const tick = async () => {
+    if (wc.isDestroyed() || Date.now() - startedAt > 30000) return;
+    try {
+      if (wc.getURL().includes('/gameplay')) {
+        const state = (await wc.executeJavaScript(
+          `document.fullscreenElement ? 'full' : /enter fullscreen/i.test(document.body ? document.body.innerText : '') ? 'ask' : 'wait'`,
+        )) as string;
+        if (state === 'full') return;
+        if (state === 'ask') {
+          await wc.executeJavaScript('document.documentElement.requestFullscreen().then(() => true, () => false)', true);
+          logger.info('Fast launch: entered fullscreen for the stream page.');
+          return;
+        }
+      }
+    } catch {
+      /* page is navigating, retry */
+    }
+    setTimeout(tick, 300);
+  };
+  setTimeout(tick, 1000);
+}
+
 function launchGame(id: string) {
   logger.info(`Direct launch: game ${id}`);
+  if (process.env.JCP_SLOW_LAUNCH !== '1') {
+    void fastLaunch(id).then((ok) => {
+      if (!ok) launchViaGamePage(id);
+    });
+    return;
+  }
+  launchViaGamePage(id);
+}
+
+function launchViaGamePage(id: string) {
   createPortalWindow(`https://cloudplay.jiogames.com/game-details?game_id=${id}`);
   const wc = portalWindow?.webContents;
   if (!wc) return;

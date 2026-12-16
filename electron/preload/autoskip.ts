@@ -1,5 +1,6 @@
 import { ipcRenderer } from 'electron';
 import { settings } from './config';
+import { isLive } from './gaming';
 
 // 3b. Auto-skip start screens (fullscreen prompt, "Press any key" banner).
 // Games differ in their start screen, so unknown screens are logged for later support.
@@ -142,7 +143,9 @@ function autoSkipTick() {
     }
   } else {
     const before = autoSkipCount.fs || 0;
-    requestClick('fs', fsBtn, 100, 2500, 'Enter Fullscreen');
+    // Once fullscreen is on the dialog is only lingering in the page. Stop pressing after a few
+    // tries: the press is a real mouse click, and by now it would land on the game.
+    if (!isLive() && !(document.fullscreenElement && before >= 4)) requestClick('fs', fsBtn, 100, 2500, 'Enter Fullscreen');
     const tries = autoSkipCount.fs || 0;
     // The page ignores clicks while it is still busy (for example "Checking Network"), so plain
     // clicks get a long time first. Only if they fail for ~30 s do we ask for fullscreen
@@ -175,7 +178,7 @@ function autoSkipTick() {
     // The button can appear before the player accepts clicks, so keep retrying for a few minutes.
     // Once a video is actually playing the game is live: never click again (a leftover Play
     // element must not receive clicks meant for the game).
-    if (anyVideoPlaying()) return;
+    if (anyVideoPlaying() || isLive()) return;
     requestClick('play', playBtn, 60, 3000, 'Play button');
     return;
   }
