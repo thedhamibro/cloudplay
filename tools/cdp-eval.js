@@ -9,7 +9,7 @@ http.get('http://127.0.0.1:' + (process.env.CDP_PORT || 9223) + '/json/list', (r
   let body = '';
   res.on('data', (c) => (body += c));
   res.on('end', () => {
-    const targets = JSON.parse(body).filter((t) => t.type === 'page' && t.url.includes(match));
+    const targets = JSON.parse(body).filter((t) => (process.env.CDP_TYPE === 'any' ? true : t.type === 'page') && t.url.includes(match));
     if (!targets.length) {
       console.log('no target matching', match);
       process.exit(1);

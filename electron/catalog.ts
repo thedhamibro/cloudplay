@@ -47,8 +47,8 @@ const CATALOG_PAGE_SCRIPT = `(async () => {
 })()`;
 
 // The site's home page rows ("Top Games this Week", "Editor's Pick", ...). Best effort: a failure
-// here never fails the catalog export. Rows hold game objects; the id field name is guessed from a
-// few likely keys, and the launcher drops any id that is not in the catalog.
+// here never fails the catalog export. Rows hold game objects; a category item's game id is item.game.id (item.id is a listing id); a slider banner holds
+// item.games[], each a listing with .game.id. The launcher drops any id that is not in the catalog.
 const FEATURED_PAGE_SCRIPT = `(async () => {
   let tok = localStorage.getItem('jioGamesToken');
   try { const p = JSON.parse(tok); if (typeof p === 'string') tok = p; } catch (e) {}
@@ -64,7 +64,8 @@ const FEATURED_PAGE_SCRIPT = `(async () => {
       if (!e.element_name || e.element_name === 'null' || e.element_name === 'Popular Categories') continue;
       const list = Array.isArray(e.details) ? e.details : [];
       if (list.length && !sample) sample = Object.keys(list[0]);
-      const ids = list.map((x) => Number(x.id ?? x.game_id ?? x.gid ?? x.g_id ?? x.eref_id)).filter((n) => Number.isFinite(n) && n > 0);
+      const gameIds = (x) => x.game ? [x.game.id] : Array.isArray(x.games) ? x.games.map((g) => g && g.game && g.game.id) : [];
+      const ids = [...new Set(list.flatMap(gameIds).map(Number).filter((n) => Number.isFinite(n) && n > 0))];
       if (ids.length) rows.push({ id: String(e.element_id), name: String(e.element_name).trim(), ids });
     }
   }

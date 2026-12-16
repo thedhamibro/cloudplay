@@ -289,7 +289,7 @@ class Launcher(Adw.Application):
         if self.refreshing:
             return
         if not os.path.exists(ELECTRON):
-            self.toast('Electron is missing. Run npm install in ~/jcloudplay/src')
+            self.toast('Electron is missing. Run npm install in ~/cloudplay')
             return
         self.refreshing = True
         self.spinner.start()
@@ -582,7 +582,7 @@ class Launcher(Adw.Application):
 
     def spawn(self, args, tag='app'):
         if not os.path.exists(ELECTRON):
-            self.toast('Electron is missing. Run npm install in ~/jcloudplay/src')
+            self.toast('Electron is missing. Run npm install in ~/cloudplay')
             return None
         log = self.new_log(tag)
         return subprocess.Popen([ELECTRON, '.', '--ozone-platform=wayland', *EXTRA_ELECTRON_ARGS, *args], cwd=APP_DIR,
