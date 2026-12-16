@@ -8,6 +8,8 @@ Keys: type to search, Enter launches the top result, Down moves into the grid, E
 selected game, Ctrl+D favourite, Ctrl+M add/remove the game in the app menu, Ctrl+R refresh catalog,
 Ctrl+1/2/3 All/Favourites/Recent, Escape clears the search.
 
+Playtime comes from the game window (playtime.jsonl, one line per finished session). `--playtime` prints it.
+
 No window: `--add-entry ID`, `--remove-entry ID`, `--list-entries` and `--refresh-entries` manage the
 app menu entries (see entries.py).
 """
@@ -47,6 +49,7 @@ ART_PX = 240          # decoded cover height in pixels (shown at about 176)
 TEX_CACHE_MAX = 300   # decoded covers kept in memory
 CONF_DIR = os.path.join(os.environ.get('XDG_CONFIG_HOME', f'{HOME}/.config'), 'jcloudplay')
 STATE_FILE = f'{CONF_DIR}/launcher.json'
+PLAYTIME_FILE = os.path.join(os.environ.get('JCP_PLAYTIME_DIR') or CONF_DIR, 'playtime.jsonl')
 SETTINGS_FILE = f'{CONF_DIR}/settings.json'
 DEFAULT_SETTINGS = {'autoSkip': True, 'hudOnStart': False, 'bitrateMbps': 8, 'recordDir': '', 'screenshotDir': '', 'lowLatency': False}
 STALE_DAYS = 7
@@ -69,6 +72,7 @@ class Game(GObject.Object):
     def __init__(self, d):
         super().__init__()
         self.d = d
+        self.play = None   # playtime totals: {'secs', 'sessions', 'last'} or None
         self.id = int(d['id'])
         self.name = d.get('name') or f'Game {self.id}'
         self.search = ' '.join(
@@ -81,9 +85,57 @@ class Game(GObject.Object):
         meta = ' · '.join(x for x in [d.get('category'), d.get('partner'), d.get('age')] if x)
         if meta:
             bits.append(meta)
+        if self.play:
+            bits.append(play_text(self.play))
         if d.get('desc'):
             bits.append(d['desc'])
         return '\n'.join(bits)
+
+
+def duration_text(secs):
+    secs = int(secs)
+    if secs < 60:
+        return f'{secs} s'
+    mins = secs // 60
+    if mins < 60:
+        return f'{mins} min'
+    h, m = divmod(mins, 60)
+    return f'{h} h {m:02d} min' if m else f'{h} h'
+
+
+def ago_text(ts_ms):
+    d = max(0, time.time() - ts_ms / 1000)
+    if d < 3600:
+        return 'just now' if d < 120 else f'{int(d // 60)} min ago'
+    if d < 86400:
+        return f'{int(d // 3600)} h ago'
+    days = int(d // 86400)
+    return 'yesterday' if days == 1 else f'{days} days ago'
+
+
+def play_text(p):
+    n = p['sessions']
+    return f'Played {duration_text(p["secs"])} in {n} session{"" if n == 1 else "s"}, last {ago_text(p["last"])}'
+
+
+def load_playtime(path=None):
+    """Totals per game from the session log: {id: {'secs', 'sessions', 'last'}}. Bad lines are skipped."""
+    totals = {}
+    try:
+        with open(path or PLAYTIME_FILE, encoding='utf-8') as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    gid, secs, end = int(r['id']), int(r['secs']), int(r['end'])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                t = totals.setdefault(gid, {'secs': 0, 'sessions': 0, 'last': 0})
+                t['secs'] += secs
+                t['sessions'] += 1
+                t['last'] = max(t['last'], end)
+    except OSError:
+        pass
+    return totals
 
 
 class Cell:
@@ -124,6 +176,8 @@ class Launcher(Adw.Application):
         state = load_json(STATE_FILE, {})
         self.fav = set(state.get('favorites', []))
         self.entry_ids = entries.installed_ids()   # games that have an app menu entry
+        self.playtime = load_playtime()
+        self.play_stamp = self.play_mtime()
         self.recent = list(state.get('recent', []))
         self.mode = 'all'
         self.sort = 'name'
@@ -149,6 +203,7 @@ class Launcher(Adw.Application):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         self.win = win = Adw.ApplicationWindow(application=self, title='JCloudPlay', default_width=1180, default_height=800)
+        win.connect('notify::is-active', lambda w, _p: w.is_active() and self.reload_playtime())
         self.toasts = Adw.ToastOverlay()
         tv = Adw.ToolbarView()
         self.toasts.set_child(tv)
@@ -216,7 +271,7 @@ class Launcher(Adw.Application):
         self.row_dd = Gtk.DropDown.new_from_strings(['All games'])
         self.row_dd.set_tooltip_text('Lists from the Jio Games home page')
         self.row_dd.connect('notify::selected', self.on_row)
-        self.sort_dd = Gtk.DropDown.new_from_strings(['A to Z', 'Newest first'])
+        self.sort_dd = Gtk.DropDown.new_from_strings(['A to Z', 'Newest first', 'Most played', 'Last played'])
         self.sort_dd.connect('notify::selected', self.on_sort)
         self.count = Gtk.Label(hexpand=True, halign=Gtk.Align.END, css_classes=['jcp-sub'])
         filters.append(self.row_dd)
@@ -299,6 +354,8 @@ class Launcher(Adw.Application):
         self.ven_dd.set_model(Gtk.StringList.new(['All vendors'] + vens))
         self.category = self.vendor = ''
         known = {g.id for g in games}
+        for g in games:
+            g.play = self.playtime.get(g.id)
         rows = []
         for r in (load_json(FEATURED, None) or {}).get('rows', []):
             ids = [i for i in dict.fromkeys(r.get('ids', [])) if i in known]
@@ -382,6 +439,11 @@ class Launcher(Adw.Application):
         if self.row:
             ia, ib = self.row['ids'].index(a.id), self.row['ids'].index(b.id)
             return (ia > ib) - (ia < ib)
+        if self.sort in ('most', 'last'):
+            key = 'secs' if self.sort == 'most' else 'last'
+            pa, pb = (a.play or {}).get(key, 0), (b.play or {}).get(key, 0)
+            if pa != pb:
+                return -1 if pa > pb else 1
         if self.sort == 'newest':
             ra, rb = a.d.get('released', ''), b.d.get('released', '')
             if ra != rb:
@@ -436,7 +498,7 @@ class Launcher(Adw.Application):
             self.update_view()
 
     def on_sort(self, dd, _p):
-        self.sort = 'name' if dd.get_selected() == 0 else 'newest'
+        self.sort = ('name', 'newest', 'most', 'last')[dd.get_selected()]
         self.refilter()
 
     def open_dir(self, path):
@@ -532,6 +594,37 @@ class Launcher(Adw.Application):
                     cell.star.handler_block(cell.star_handler)
                     cell.star.set_active(g.id in self.fav)
                     cell.star.handler_unblock(cell.star_handler)
+
+    # ---------- playtime ----------
+    def play_mtime(self):
+        try:
+            return os.stat(PLAYTIME_FILE).st_mtime_ns
+        except OSError:
+            return 0
+
+    def reload_playtime(self):
+        """Pick up sessions finished since we last looked (a game just ended). Cheap when nothing changed."""
+        stamp = self.play_mtime()
+        if stamp == self.play_stamp:
+            return
+        self.play_stamp = stamp
+        self.playtime = load_playtime()
+        for g in self.store:
+            g.play = self.playtime.get(g.id)
+        for cell in self.cells.values():
+            if cell.game is not None:
+                cell.pic.get_parent().get_parent().set_tooltip_text(cell.game.tooltip())
+        if self.sort in ('most', 'last'):
+            self.refilter()
+
+    def playtime_text(self):
+        if not self.playtime:
+            return 'Nothing recorded yet. Time is counted while a stream is live.'
+        total = sum(t['secs'] for t in self.playtime.values())
+        names = {g.id: g.name for g in self.store}
+        top = sorted(self.playtime.items(), key=lambda kv: -kv[1]['secs'])[:3]
+        best = ', '.join(f'{names.get(i, "game " + str(i))} ({duration_text(t["secs"])})' for i, t in top)
+        return f'{duration_text(total)} across {len(self.playtime)} games. Most played: {best}'
 
     # ---------- app menu entries ----------
     def set_entry(self, g, on):
@@ -799,6 +892,10 @@ class Launcher(Adw.Application):
         g2.add(self.folder_row('Recordings folder', 'recordDir', f'{HOME}/Videos/JCloudPlay', dlg))
         g2.add(self.folder_row('Screenshots folder', 'screenshotDir', f'{HOME}/Pictures/JCloudPlay', dlg))
 
+        g5 = Adw.PreferencesGroup(title='Playtime', description='Counted while a stream is live. Stored in playtime.jsonl next to settings.json.')
+        page.add(g5)
+        g5.add(Adw.ActionRow(title='Total', subtitle=self.playtime_text()))
+
         g4 = Adw.PreferencesGroup(title='App menu', description='Games listed here can be started from the system launcher. Ctrl+M toggles the selected game.')
         page.add(g4)
         menu_row = Adw.ActionRow(title='Game entries', subtitle=self.entries_text())
@@ -1024,11 +1121,19 @@ class Launcher(Adw.Application):
 
 def entries_cli(argv):
     """No-window commands for the app menu entries. Returns an exit code, or None to open the launcher."""
-    flags = ('--add-entry', '--remove-entry', '--list-entries', '--refresh-entries')
+    flags = ('--add-entry', '--remove-entry', '--list-entries', '--refresh-entries', '--playtime')
     cmd = next((a for a in argv[1:] if a in flags), None)
     if cmd is None:
         return None
     games = {int(g['id']): g for g in (load_json(CATALOG, None) or {}).get('games', [])}
+    if cmd == '--playtime':
+        totals = load_playtime()
+        if not totals:
+            print('nothing recorded yet')
+        for gid, t in sorted(totals.items(), key=lambda kv: -kv[1]['secs']):
+            print(f'{duration_text(t["secs"]):>10}  {t["sessions"]:>3}x  last {ago_text(t["last"]):<12} {games.get(gid, {}).get("name", "game " + str(gid))}')
+        print(f'total {duration_text(sum(t["secs"] for t in totals.values()))}')
+        return 0
     if cmd == '--list-entries':
         for gid in sorted(entries.installed_ids()):
             print(gid, games.get(gid, {}).get('name', '(not in the catalogue)'))

@@ -3,6 +3,7 @@ import * as path from 'path';
 import { logger } from './logger';
 import { runCatalogExport } from './catalog';
 import { registerSessionIpc } from './session';
+import { endSession, recoverPlaytime, startSession } from './playtime';
 
 let portalWindow: BrowserWindow | null = null;
 let displayBlockerId: number | null = null;
@@ -92,7 +93,25 @@ function enterFullscreenWhenAsked(wc: Electron.WebContents) {
   setTimeout(tick, 1000);
 }
 
+// The game being played: the one we were asked to launch, or for a plain portal window whatever the
+// site last opened (it keeps that in localStorage).
+let launchedGameId: string | null = directGameId;
+const STREAM_IDLE_MS = 8000; // the page calls a stream over this long after its last stats
+async function currentGame(): Promise<number | null> {
+  let id: string | null = launchedGameId;
+  if (!id && portalWindow && !portalWindow.webContents.isDestroyed()) {
+    try {
+      id = (await portalWindow.webContents.executeJavaScript(`localStorage.getItem('latestGameId')`)) as string | null;
+    } catch {
+      id = null;
+    }
+  }
+  const n = Number(id);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function launchGame(id: string) {
+  launchedGameId = id;
   logger.info(`Direct launch: game ${id}`);
   if (process.env.JCP_SLOW_LAUNCH !== '1') {
     void fastLaunch(id).then((ok) => {
@@ -155,7 +174,19 @@ if (!app.requestSingleInstanceLock()) {
     registerSessionIpc(directGameId);
     // The game page reports when a stream is live: keep the screen awake while it is.
     ipcMain.on('window:toggle-fullscreen', () => portalWindow?.setFullScreen(!portalWindow.isFullScreen()));
-    ipcMain.on('game:live', (_event, live: boolean) => setKeepAwake(live));
+    recoverPlaytime();
+    // Several frames report their own live state (the page and the vendor's player frame). The stream
+    // is live while any of them is.
+    const liveFrames = new Set<string>();
+    ipcMain.on('game:live', (event, live: boolean) => {
+      const key = `${event.processId}:${event.frameId}`;
+      if (live) liveFrames.add(key);
+      else liveFrames.delete(key);
+      const any = liveFrames.size > 0;
+      setKeepAwake(any);
+      if (any) void currentGame().then((id) => id && startSession(id));
+      else endSession(Date.now() - STREAM_IDLE_MS);
+    });
 
     logger.info('Electron Main process ready.');
     if (exportCatalog) {
@@ -258,6 +289,7 @@ function createPortalWindow(targetUrl?: string) {
 }
 
 app.on('will-quit', () => {
+  endSession();
   setKeepAwake(false);
   logger.info('App shutting down.');
 });
