@@ -2,3 +2,6 @@ node_modules/
 dist/
 *.log
 __pycache__/
+
+# local-only helper
+tools/live-measure.py
