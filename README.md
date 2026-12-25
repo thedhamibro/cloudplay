@@ -1,4 +1,4 @@
-# JCloudPlay
+# JioCloudPlay
 
 A Linux client for [JioGames Cloud](https://cloudplay.jiogames.com).
 
@@ -10,6 +10,16 @@ The website works, but I wanted to skip the browser tab and the same start scree
 You can also [put your games in your app menu](#games-in-your-app-menu) and open them like any installed game.
 
 It's unofficial and has nothing to do with Jio. You need your own JioGames Cloud account, and the games still run on their servers.
+
+![The launcher showing the game library as a cover grid](docs/screenshots/library.jpg)
+
+![The Favourites tab with a dozen starred games](docs/screenshots/favourites.jpg)
+
+![Just Cause 4 running with the stats overlay in the top right corner](docs/screenshots/hud.jpg)
+
+| Type to search | Settings |
+| --- | --- |
+| ![Search results for "lego"](docs/screenshots/search.jpg) | ![Settings dialog](docs/screenshots/settings.jpg) |
 
 ## What you get
 
@@ -97,11 +107,11 @@ cd cloudplay
 ./scripts/install.sh
 ```
 
-That installs the dependencies, builds the app and adds **JCloudPlay** to your app menu. Run it again after a `git pull`, or if you move the folder.
+That installs the dependencies, builds the app and adds **JioCloudPlay** to your app menu. Run it again after a `git pull`, or if you move the folder.
 
 ## Run
 
-Open **JCloudPlay** from your app menu.
+Open **JioCloudPlay** from your app menu.
 
 The first time, click the person icon in the top bar, log in, close that window and press `Ctrl+R`. The game list loads and you're set. The login is remembered.
 

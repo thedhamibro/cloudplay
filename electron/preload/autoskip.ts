@@ -60,7 +60,7 @@ function requestClick(key: string, el: HTMLElement, maxTries: number, gap: numbe
   });
   autoSkipLast[key] = now;
   autoSkipCount[key] = (autoSkipCount[key] || 0) + 1;
-  console.log('JCloudPlay: auto-skip clicking ' + label + ' (try ' + autoSkipCount[key] + ', ' + (window === window.top ? 'top frame' : 'sub-frame ' + window.location.origin) + ')');
+  console.log('JioCloudPlay: auto-skip clicking ' + label + ' (try ' + autoSkipCount[key] + ', ' + (window === window.top ? 'top frame' : 'sub-frame ' + window.location.origin) + ')');
   return true;
 }
 
@@ -77,7 +77,7 @@ function dumpUnknown() {
   const dump = items.join(' | ');
   if (dump && dump !== lastUnknownDump) {
     lastUnknownDump = dump;
-    console.log('JCloudPlay: start-screen elements [' + (window === window.top ? 'top' : window.location.origin) + ']: ' + dump.slice(0, 900));
+    console.log('JioCloudPlay: start-screen elements [' + (window === window.top ? 'top' : window.location.origin) + ']: ' + dump.slice(0, 900));
   }
 }
 
@@ -167,7 +167,7 @@ function autoSkipTick() {
     if (!autoSkipLast.key || now - autoSkipLast.key > 4000) {
       ipcRenderer.send('autoskip:key');
       autoSkipLast.key = now;
-      console.log('JCloudPlay: auto-skip sent key for banner');
+      console.log('JioCloudPlay: auto-skip sent key for banner');
     }
     return;
   }
@@ -188,6 +188,6 @@ function autoSkipTick() {
 }
 
 if (window !== window.top) {
-  console.log('JCloudPlay: preload active in sub-frame ' + window.location.href.slice(0, 120));
+  console.log('JioCloudPlay: preload active in sub-frame ' + window.location.href.slice(0, 120));
 }
 setInterval(autoSkipTick, 400);

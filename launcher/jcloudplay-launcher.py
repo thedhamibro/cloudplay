@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""JCloudPlay launcher: a native GTK4 game picker for JioGamesCloud.
+"""JioCloudPlay launcher: a native GTK4 game picker for JioGamesCloud.
 
 Reads the catalog written by `electron . --export-catalog`, shows a searchable cover grid and
 starts the game window with `electron . --game <id>`. It never touches the stream itself.
@@ -205,7 +205,7 @@ class Launcher(Adw.Application):
         prov.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-        self.win = win = Adw.ApplicationWindow(application=self, title='JCloudPlay', default_width=1180, default_height=800)
+        self.win = win = Adw.ApplicationWindow(application=self, title='JioCloudPlay', default_width=1180, default_height=800)
         win.connect('notify::is-active', lambda w, _p: w.is_active() and self.reload_playtime())
         self.toasts = Adw.ToastOverlay()
         tv = Adw.ToolbarView()
@@ -800,7 +800,7 @@ class Launcher(Adw.Application):
 
     def download(self, gid, url, path):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'JCloudPlay-launcher'})
+            req = urllib.request.Request(url, headers={'User-Agent': 'JioCloudPlay-launcher'})
             with urllib.request.urlopen(req, timeout=15) as r:
                 data = r.read()
             tmp = path + '.part'
@@ -935,7 +935,7 @@ class Launcher(Adw.Application):
         page.add(g4)
         menu_row = Adw.ActionRow(title='Game entries', subtitle=self.entries_text())
         add_fav = Gtk.Button(label='Add favourites', valign=Gtk.Align.CENTER, tooltip_text='Add every favourite game')
-        rm_all = Gtk.Button(label='Remove all', valign=Gtk.Align.CENTER, tooltip_text='Remove every game entry made by JCloudPlay')
+        rm_all = Gtk.Button(label='Remove all', valign=Gtk.Align.CENTER, tooltip_text='Remove every game entry made by JioCloudPlay')
 
         def on_add_fav(_b):
             favs = [g for g in self.store if g.id in self.fav and g.id not in self.entry_ids]

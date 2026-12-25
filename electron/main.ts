@@ -232,7 +232,7 @@ function createPortalWindow(targetUrl?: string) {
   portalWindow = new BrowserWindow({
     width: 1440,
     height: 900,
-    title: 'JCloudPlay - JioGames Cloud',
+    title: 'JioCloudPlay - JioGames Cloud',
     autoHideMenuBar: true,
     backgroundColor: '#05070f',
     webPreferences: {

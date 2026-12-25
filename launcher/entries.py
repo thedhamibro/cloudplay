@@ -1,5 +1,5 @@
 """App menu entries: one .desktop file (and icon) per game, so a game can be started from the
-system launcher without opening the JCloudPlay launcher.
+system launcher without opening the JioCloudPlay launcher.
 
 Every file we write carries `X-JCloudPlay-Game=<id>`, and we only ever list, rewrite or delete files
 that have it. Nothing else in the applications folder is touched.
@@ -108,7 +108,7 @@ def make_icon(game):
             return False
         try:
             os.makedirs(ART_DIR, exist_ok=True)
-            req = urllib.request.Request(url, headers={'User-Agent': 'JCloudPlay-launcher'})
+            req = urllib.request.Request(url, headers={'User-Agent': 'JioCloudPlay-launcher'})
             with urllib.request.urlopen(req, timeout=15) as r:
                 data = r.read()
             with open(art + '.part', 'wb') as f:

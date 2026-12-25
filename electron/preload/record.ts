@@ -110,7 +110,7 @@ async function startRecording() {
         recBadge?.remove();
         recBadge = null;
       }, 3000);
-      console.log('JCloudPlay: GPU recording started -> ' + file);
+      console.log('JioCloudPlay: GPU recording started -> ' + file);
       return;
     }
     flashRecMessage('GPU recording unavailable, using the built-in recorder');
@@ -166,7 +166,7 @@ async function startRecording() {
   rec.start(2000);
   recTick = setInterval(renderRecBadge, 500);
   renderRecBadge();
-  console.log('JCloudPlay: recording started (' + mime + ') -> ' + filePath);
+  console.log('JioCloudPlay: recording started (' + mime + ') -> ' + filePath);
 }
 
 // Starting can take a while (a screen share picker), so ignore further presses until it is done.
@@ -200,7 +200,7 @@ export async function takeScreenshot() {
     const saved: string | null = await ipcRenderer.invoke('shot:save', hint, new Uint8Array(await blob.arrayBuffer()));
     flashRecMessage(saved ? 'Screenshot saved' : 'Could not save screenshot');
   } catch (e) {
-    console.warn('JCloudPlay: screenshot failed', e);
+    console.warn('JioCloudPlay: screenshot failed', e);
     flashRecMessage('Screenshot failed');
   }
 }

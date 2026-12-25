@@ -60,7 +60,7 @@ export const injectHook = () => {
       try {
         new MutationObserver(scanFrames).observe(document, { childList: true, subtree: true });
       } catch (e) {
-        console.warn('JCloudPlay: frame observer failed', e);
+        console.warn('JioCloudPlay: frame observer failed', e);
       }
       setInterval(scanFrames, 150);
       try { scanFrames(); } catch (e) {}
@@ -83,7 +83,7 @@ export const injectHook = () => {
             // Send serialized array of statistics back to preload script context
             window.postMessage({ type: 'JCLOUDPLAY_WEBRTC_STATS', stats: statsList, pc: pc.__jcpId }, '*');
           } catch (e) {
-            console.error('JCloudPlay: Stats retrieval failed:', e);
+            console.error('JioCloudPlay: Stats retrieval failed:', e);
           }
         }
       }, 1000);
@@ -95,11 +95,11 @@ export const injectHook = () => {
     script.textContent = scriptContent;
     document.documentElement.appendChild(script);
     script.remove();
-    console.log('JCloudPlay: Synchronously injected main world hook tag.');
+    console.log('JioCloudPlay: Synchronously injected main world hook tag.');
   } catch (err) {
-    console.warn('JCloudPlay: Preload tag injection failed, falling back to executeJavaScript:', err);
+    console.warn('JioCloudPlay: Preload tag injection failed, falling back to executeJavaScript:', err);
     webFrame.executeJavaScript(scriptContent)
-      .then(() => console.log('JCloudPlay: Main world hook script executed via executeJavaScript.'))
-      .catch((e) => console.error('JCloudPlay: executeJavaScript hook failed:', e));
+      .then(() => console.log('JioCloudPlay: Main world hook script executed via executeJavaScript.'))
+      .catch((e) => console.error('JioCloudPlay: executeJavaScript hook failed:', e));
   }
 };

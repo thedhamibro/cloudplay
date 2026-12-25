@@ -15,7 +15,7 @@ export function parseAndSendStats(statsList: any[], pcId: number = 0) {
   if ((pcDiagCount[pcId] = (pcDiagCount[pcId] || 0) + 1) <= 3) {
     const types: Record<string, number> = {};
     statsList.forEach((r: any) => { const k = r.type + (r.kind ? ':' + r.kind : ''); types[k] = (types[k] || 0) + 1; });
-    console.log('JCloudPlay: pc', pcId, 'report types', JSON.stringify(types));
+    console.log('JioCloudPlay: pc', pcId, 'report types', JSON.stringify(types));
   }
 
   let rtt: number | null = null;

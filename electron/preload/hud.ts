@@ -14,7 +14,7 @@ function ensureHud(): HTMLDivElement {
       'position:fixed;top:12px;right:12px;z-index:2147483647;pointer-events:none;' +
       'background:rgba(0,0,0,.72);color:#e8f5ec;font:12px/1.5 ui-monospace,monospace;' +
       'padding:8px 10px;border-radius:8px;border:1px solid rgba(34,197,94,.45);white-space:pre;';
-    hudEl.textContent = 'JCloudPlay HUD\nwaiting for stats...';
+    hudEl.textContent = 'JioCloudPlay HUD\nwaiting for stats...';
   }
   const host = hudHost();
   if (hudEl.parentElement !== host) host.appendChild(hudEl);
@@ -50,7 +50,7 @@ export function updateHud(s: {
   if (!hudVisible) return;
   const f = (v: number | null, d = 0, unit = '') => (v === null || v === undefined ? '--' : v.toFixed(d) + unit);
   ensureHud().textContent =
-    `JCloudPlay HUD\n` +
+    `JioCloudPlay HUD\n` +
     `Ping    ${f(s.rtt, 0, ' ms')}\n` +
     `Jitter  ${f(s.jitter, 1, ' ms')}\n` +
     `Loss    ${f(s.packetLossRate, 2, ' %')}\n` +

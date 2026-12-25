@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start JCloudPlay.
+# Start JioCloudPlay.
 #   start.sh                  open the game launcher (GTK)
 #   start.sh <game_id>        boot straight into that game (no launcher)
 #   start.sh --force <id>     same, even if a game is already running (it replaces that game)
@@ -46,7 +46,7 @@ PY
 )
       msg="Already playing ${name:-game $cur}. Close it first, or run: start.sh --force $1"
       echo "$msg" >&2
-      notify-send -a JCloudPlay "JCloudPlay" "$msg" 2>/dev/null
+      notify-send -a JioCloudPlay "JioCloudPlay" "$msg" 2>/dev/null
       exit 3
     fi
   fi

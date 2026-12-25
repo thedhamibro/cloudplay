@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build JCloudPlay and add it to the app menu. Safe to run again, e.g. after git pull.
+# Build JioCloudPlay and add it to the app menu. Safe to run again, e.g. after git pull.
 # The menu entry points at this folder, so run it again if you move the folder.
 set -e
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
@@ -15,7 +15,7 @@ mkdir -p "$APPS"
 cat > "$APPS/jcloudplay.desktop" <<ENTRY
 [Desktop Entry]
 Type=Application
-Name=JCloudPlay
+Name=JioCloudPlay
 Comment=Launch JioGames Cloud games
 Exec="$ROOT/launcher/jcloudplay-launcher"
 Icon=applications-games
@@ -24,4 +24,4 @@ Terminal=false
 StartupWMClass=dev.sehajj.jcloudplay.launcher
 ENTRY
 
-echo "Done. Open JCloudPlay from your app menu."
+echo "Done. Open JioCloudPlay from your app menu."
