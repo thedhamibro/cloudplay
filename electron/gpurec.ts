@@ -1,13 +1,17 @@
 import { ChildProcess, execFile, spawn } from 'child_process';
 import * as fs from 'fs';
 import { BrowserWindow, screen } from 'electron';
+import * as path from 'path';
 import { logger } from './logger';
+import { configDir } from './settings';
 
 // GPU recording: capture the game window's screen area and encode it on the Intel iGPU (VAAPI H.264),
 // so the CPU stays free for the stream. wf-recorder does this on Hyprland, ffmpeg (x11grab) on X11.
-// It records what is on screen, so the game window must be visible and system audio (the default
-// output's monitor) is what you hear.
+// Where neither works (GNOME, KDE, NVIDIA), gpu-screen-recorder is used if it is installed.
+// The first two record what is on screen, so the game window must be visible. All of them record
+// system audio (the default output).
 let proc: ChildProcess | null = null;
+let pending: ChildProcess | null = null; // started, not yet confirmed to be recording
 let outFile = '';
 let startedAt = 0;
 
@@ -48,8 +52,11 @@ function x11Geometry(): { x: number; y: number; w: number; h: number } | null {
   return w >= 64 && h >= 64 ? { x, y, w, h } : null;
 }
 
-// The recorder to run for this session, or null if it cannot work here.
-async function recorderCommand(o: GpuOptions): Promise<{ cmd: string; args: string[] } | null> {
+export interface GpuOptions { file: string; bitrateMbps: number; height: number; fps: number }
+interface Recorder { cmd: string; args: string[] }
+
+// wf-recorder (Hyprland only, it needs hyprctl for the window position) or ffmpeg (X11).
+async function screenAreaRecorder(o: GpuOptions): Promise<Recorder | null> {
   if (!fs.existsSync(RENDER_NODE)) return null;
   const wayland = !!process.env.WAYLAND_DISPLAY;
   const g = wayland ? await windowGeometry() : x11Geometry();
@@ -78,35 +85,80 @@ async function recorderCommand(o: GpuOptions): Promise<{ cmd: string; args: stri
   return { cmd: 'ffmpeg', args };
 }
 
-export interface GpuOptions { file: string; bitrateMbps: number; height: number; fps: number }
+// gpu-screen-recorder. On Wayland it asks through the desktop's screen share picker (the choice is
+// remembered), on X11 it takes the game window itself.
+function gsrRecorder(o: GpuOptions): Recorder | null {
+  let capture: string[];
+  if (process.env.WAYLAND_DISPLAY) {
+    capture = ['-w', 'portal', '-restore-portal-session', 'yes', '-portal-session-token-filepath', path.join(configDir(), 'gsr-portal-token')];
+  } else {
+    const win = BrowserWindow.getAllWindows().find((w) => w.isVisible() && !w.isMinimized());
+    if (!win) return null;
+    capture = ['-w', String(win.getNativeWindowHandle().readUInt32LE(0))];
+  }
+  const args = [...capture, '-f', String(o.fps || 60), '-k', 'h264', '-bm', 'cbr', '-q', String(Math.round(o.bitrateMbps * 1000)),
+    '-ac', 'aac', '-a', 'default_output', '-o', o.file];
+  // -s is a size limit that keeps the aspect ratio, so only the height needs to bind.
+  if (o.height > 0) args.push('-s', `7680x${o.height}`);
+  return { cmd: 'gpu-screen-recorder', args };
+}
 
-// Resolves to the file path once the recorder is running, or null (the caller falls back to the built-in recorder).
-export async function startGpuRecording(o: GpuOptions): Promise<string | null> {
-  if (proc) return null;
-  const rec = await recorderCommand(o);
-  if (!rec) return null;
-  const { cmd, args } = rec;
-  const p = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+// Run one recorder and wait until it is really recording. wf-recorder and ffmpeg fail at once if they
+// are going to. gpu-screen-recorder may sit in the screen share picker, so wait for its output file.
+async function launch(rec: Recorder, file: string): Promise<boolean> {
+  const viaFile = rec.cmd === 'gpu-screen-recorder';
+  const p = spawn(rec.cmd, rec.args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  pending = p;
   let err = '';
-  p.stderr?.on('data', (d) => (err += String(d)));
-  const failed = await new Promise<boolean>((resolve) => {
-    p.once('exit', () => resolve(true));
-    p.once('error', () => resolve(true)); // not installed
-    setTimeout(() => resolve(false), 1200);
+  p.stderr?.on('data', (d) => (err = (err + String(d)).slice(-4000)));
+  const ok = await new Promise<boolean>((resolve) => {
+    let poll: NodeJS.Timeout | null = null;
+    let limit: NodeJS.Timeout | null = null;
+    const done = (v: boolean) => {
+      if (poll) clearInterval(poll);
+      if (limit) clearTimeout(limit);
+      resolve(v);
+    };
+    p.once('exit', () => done(false));
+    p.once('error', () => done(false)); // not installed
+    if (viaFile) {
+      poll = setInterval(() => fs.existsSync(file) && done(true), 200);
+      // It ignores SIGINT while the picker is open.
+      limit = setTimeout(() => {
+        p.kill('SIGKILL');
+        done(false);
+      }, 90000);
+    } else {
+      limit = setTimeout(() => done(true), 1200);
+    }
   });
-  if (failed) {
-    logger.warn(`GPU recording did not start: ${err.trim().slice(-300)}`);
-    return null;
+  pending = null;
+  if (!ok) {
+    logger.warn(`${rec.cmd} did not start recording: ${err.trim().slice(-300)}`);
+    return false;
   }
   proc = p;
-  outFile = o.file;
+  outFile = file;
   startedAt = Date.now();
   p.once('exit', (code) => {
     logger.info(`GPU recording finished (exit ${code}): ${outFile}`);
     if (proc === p) proc = null;
   });
-  logger.info(`GPU recording started: ${o.file} (${args.join(' ')})`);
-  return o.file;
+  logger.info(`GPU recording started: ${rec.cmd} ${rec.args.join(' ')}`);
+  return true;
+}
+
+// Resolves to the file path once a recorder is running, or null (the caller falls back to the built-in recorder).
+// JCP_RECORDER=gpu-screen-recorder skips the others, to try it on a desktop where they work.
+export async function startGpuRecording(o: GpuOptions): Promise<string | null> {
+  if (proc || pending) return null;
+  if (process.env.JCP_RECORDER !== 'gpu-screen-recorder') {
+    const first = await screenAreaRecorder(o);
+    if (first && (await launch(first, o.file))) return o.file;
+  }
+  const second = gsrRecorder(o);
+  if (second && (await launch(second, o.file))) return o.file;
+  return null;
 }
 
 export const gpuRecordingOn = () => proc !== null;
@@ -114,6 +166,7 @@ export const gpuRecordingElapsed = () => (proc ? Date.now() - startedAt : 0);
 
 // SIGINT lets the recorder finish the file properly. Resolves when it has exited.
 export function stopGpuRecording(): Promise<void> {
+  pending?.kill('SIGKILL');
   const p = proc;
   if (!p) return Promise.resolve();
   return new Promise((resolve) => {

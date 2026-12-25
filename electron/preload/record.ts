@@ -169,9 +169,15 @@ async function startRecording() {
   console.log('JCloudPlay: recording started (' + mime + ') -> ' + filePath);
 }
 
+// Starting can take a while (a screen share picker), so ignore further presses until it is done.
+let starting = false;
+
 export function toggleRecording() {
   if (recorder || gpuRec) stopRecording();
-  else void startRecording();
+  else if (!starting) {
+    starting = true;
+    void startRecording().finally(() => (starting = false));
+  }
 }
 
 window.addEventListener('beforeunload', stopRecording);

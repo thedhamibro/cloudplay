@@ -25,8 +25,8 @@ It's unofficial and has nothing to do with Jio. You need your own JioGames Cloud
 
 I built this for my own laptop: CachyOS, Hyprland, an old Intel iGPU. That's where it gets used, so keep that in mind.
 
-- **Wayland only.** The game window is always started with the Wayland backend.
-- **GPU recording needs Hyprland**, because it asks `hyprctl` where the window is. Without it you get the built-in recorder, which costs a lot more CPU.
+- **Wayland and X11.** It's used daily on Wayland. X11 has only had basic tests on a virtual server and XWayland, with no real game streamed.
+- **GPU recording** uses `wf-recorder` on Hyprland and `ffmpeg` on X11. Elsewhere (GNOME, KDE, NVIDIA) it tries `gpu-screen-recorder` if you have it, which is new and **not tested yet**. If none of these work you get the built-in recorder, which costs a lot more CPU.
 - Other distros and compositors may well work. I haven't tried them.
 
 ### System packages
@@ -39,6 +39,8 @@ Pick your distro. The `wf-recorder`, `ffmpeg` and `libnotify` ones are optional 
 ```sh
 sudo pacman -S --needed nodejs npm git gtk4 libadwaita python-gobject xdg-utils \
   wf-recorder ffmpeg libnotify
+# only for GNOME, KDE or NVIDIA recording
+sudo pacman -S --needed gpu-screen-recorder
 ```
 
 </details>

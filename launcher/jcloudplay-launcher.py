@@ -909,11 +909,16 @@ class Launcher(Adw.Application):
             row.connect('notify::selected', lambda r, _p: self.set_setting(key, values[r.get_selected()]))
             return row
 
-        gpu_tool = 'wf-recorder' if os.environ.get('WAYLAND_DISPLAY') else 'ffmpeg'
-        has_gpu = shutil.which(gpu_tool) is not None
+        if not os.environ.get('WAYLAND_DISPLAY'):
+            gpu_tools = ['ffmpeg', 'gpu-screen-recorder']
+        elif os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
+            gpu_tools = ['wf-recorder', 'gpu-screen-recorder']
+        else:
+            gpu_tools = ['gpu-screen-recorder']
+        has_gpu = any(shutil.which(t) for t in gpu_tools)
         g2.add(choice_row('Recording method',
-                          'GPU uses the graphics chip, so the game keeps running smoothly. It records the screen area of the game window and your system audio, so keep the window visible'
-                          if has_gpu else f'GPU recording needs {gpu_tool} (sudo pacman -S {gpu_tool}). Until then the built-in recorder is used',
+                          'GPU uses the graphics chip, so the game keeps running smoothly. It records the screen area of the game window and your system audio, so keep the window visible. On GNOME and KDE it may first ask what to share: pick the game window'
+                          if has_gpu else f'GPU recording needs {gpu_tools[0]} (sudo pacman -S {gpu_tools[0]}). Until then the built-in recorder is used',
                           'recordEngine', ['GPU', 'Built-in (uses the CPU)'], ['gpu', 'software'], 'gpu'))
         g2.add(choice_row('Recording resolution', 'Smaller means less work for the encoder and smaller files. Never above the stream size',
                           'recordHeight', ['Same as the stream', '1080p', '720p', '540p', '480p'], [0, 1080, 720, 540, 480], 0))
