@@ -35,7 +35,7 @@ It's unofficial and has nothing to do with Jio. You need your own JioGames Cloud
 
 I built this for my own laptop: CachyOS, Hyprland, an old Intel iGPU. That's where it gets used, so keep that in mind.
 
-- **Wayland and X11.** It's used daily on Wayland. X11 has only had basic tests on a virtual server and XWayland, with no real game streamed.
+- **Wayland and X11.** It's used daily on Wayland. Also supports X11, although it isnt tested much.
 - **GPU recording** uses `wf-recorder` on Hyprland and `ffmpeg` on X11. Elsewhere (GNOME, KDE, NVIDIA) it tries `gpu-screen-recorder` if you have it, which is new and **not tested yet**. If none of these work you get the built-in recorder, which costs a lot more CPU.
 - Other distros and compositors may well work. I haven't tried them.
 
@@ -117,14 +117,14 @@ The first time, click the person icon in the top bar, log in, close that window 
 
 ## Games in your app menu
 
-This is the quickest way to play. Add a game once, and from then on you search its name in your app menu (or Rofi, Fuzzel, whatever you use), hit Enter, and it opens straight into the game. No launcher in between.
+This is the quickest way to play. Add a game once, and from then on you search its name in your app menu (or Rofi, Fuzzel, whatever you use), hit Enter, and it opens straight into the game.
 
 - **One game:** select it in the launcher and press `Ctrl+M`. A pin badge shows it's added. Press `Ctrl+M` again to remove it.
 - **All your favourites:** open settings (`Ctrl+,`), go to **App menu** and click **Add favourites**. **Remove all** is right next to it.
 
 Each entry uses the game's name and its cover as the icon. When the game list refreshes, entries are updated, and games that have left the catalogue are removed.
 
-If a game is already running, clicking another one won't kick you out of it. You get a notification instead.
+If a game is already running, clicking another one won't work
 
 ### From a terminal
 
@@ -191,7 +191,7 @@ GPU recording captures what's on screen plus your system audio. Keep the game vi
 
 - To read stream stats, the game window injects a script into the page and removes the site's Content Security Policy headers. It also runs without Electron's sandbox. That makes it less locked down than your browser, so use it for JioGames and nothing else.
 - Auto-skip and fast launch depend on how Jio's site works today. If they change it, these can break. Both can be turned off in settings.
-- Using a third-party client might not be something Jio's terms allow. I don't know. Your account, your call.
+- Using a third-party client might not be something Jio's terms allow. I don't know. 
 
 ## Code map
 
@@ -203,7 +203,7 @@ scripts/     install, start and stop
 tools/       Chrome DevTools helpers I use for debugging
 ```
 
-After changing anything in `electron/`, run `npm run build` again (or keep `npm run watch` going).
+After changing anything in `electron/`, run `npm run build` again.
 
 ## Credits and license
 
