@@ -99,6 +99,17 @@ function findInDocs(re: RegExp): HTMLElement | null {
 
 const PLAY_RE = /^(play|play now|start|start game)$/i;
 
+// Some vendors (Blacknut) start sending video while the poster with its Play button is still up, so
+// "video is playing" does not mean the poster is gone. Go by the button: keep pressing it while it is
+// on top, and once it has gone for good, never press it again. After a stream is up, also stop
+// pressing two minutes after the page loaded, so nothing is clicked late in a game.
+const PLAY_LIVE_LIMIT_MS = 120000;
+const PLAY_GONE_MS = 3000;
+const pageStartedAt = Date.now();
+let playSeen = false;
+let playGoneSince = 0;
+let playDismissed = false;
+
 function isRendered(el: HTMLElement): boolean {
   const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el);
   const r = el.getBoundingClientRect();
@@ -174,13 +185,19 @@ function autoSkipTick() {
 
   // Step 3: a poster screen with a green "Play" button (some games / vendors), in any frame.
   const playBtn = findInDocs(PLAY_RE);
+  const streaming = anyVideoPlaying() || isLive();
   if (playBtn) {
+    playSeen = true;
+    playGoneSince = 0;
     // The button can appear before the player accepts clicks, so keep retrying for a few minutes.
-    // Once a video is actually playing the game is live: never click again (a leftover Play
-    // element must not receive clicks meant for the game).
-    if (anyVideoPlaying() || isLive()) return;
+    // A leftover Play element must not receive clicks meant for the game.
+    if (playDismissed || (streaming && Date.now() - pageStartedAt > PLAY_LIVE_LIMIT_MS)) return;
     requestClick('play', playBtn, 60, 3000, 'Play button');
     return;
+  }
+  if (playSeen && streaming) {
+    playGoneSince = playGoneSince || Date.now();
+    if (Date.now() - playGoneSince >= PLAY_GONE_MS) playDismissed = true;
   }
 
   // Unknown screen: log what is visible so a new variant can be supported.
