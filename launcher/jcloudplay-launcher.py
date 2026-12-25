@@ -55,6 +55,8 @@ SETTINGS_FILE = f'{CONF_DIR}/settings.json'
 DEFAULT_SETTINGS = {'autoSkip': True, 'hudOnStart': False, 'bitrateMbps': 8, 'recordDir': '', 'screenshotDir': '', 'lowLatency': False, 'fastLaunch': True, 'recordEngine': 'gpu', 'recordHeight': 0, 'recordFps': 0}
 STALE_DAYS = 7
 EXTRA_ELECTRON_ARGS = os.environ.get('JCP_ELECTRON_ARGS', '').split()
+# Match the session: Wayland when there is a Wayland socket, X11 otherwise. Same rule as scripts/start.sh.
+OZONE_FLAG = f"--ozone-platform={'wayland' if os.environ.get('WAYLAND_DISPLAY') else 'x11'}"
 
 CSS = b"""
 .jcp-card { padding: 6px; border-radius: 14px; }
@@ -385,7 +387,7 @@ class Launcher(Adw.Application):
         def work():
             try:
                 log = self.new_log('catalog')
-                rc = subprocess.run([ELECTRON, '.', '--ozone-platform=wayland', '--export-catalog'], cwd=APP_DIR,
+                rc = subprocess.run([ELECTRON, '.', OZONE_FLAG, '--export-catalog'], cwd=APP_DIR,
                                     stdout=log, stderr=log, timeout=150).returncode
             except Exception:
                 rc = 1
@@ -475,6 +477,11 @@ class Launcher(Adw.Application):
 
     def on_search(self, entry):
         self.query = entry.get_text().strip().casefold()
+        # Type-to-search: on X11 the first key reaches the box but focus stays on the grid, so the
+        # rest of the word is lost. Move focus over, keeping the cursor at the end.
+        if entry.get_text() and entry.get_focus_child() is None:
+            entry.get_delegate().grab_focus_without_selecting()
+            entry.set_position(-1)
         self.refilter()
 
     def on_search_enter(self, entry):
@@ -828,7 +835,7 @@ class Launcher(Adw.Application):
             self.toast('Electron is missing. Run npm install in ~/cloudplay')
             return None
         log = self.new_log(tag)
-        return subprocess.Popen([ELECTRON, '.', '--ozone-platform=wayland', *EXTRA_ELECTRON_ARGS, *args], cwd=APP_DIR,
+        return subprocess.Popen([ELECTRON, '.', OZONE_FLAG, *EXTRA_ELECTRON_ARGS, *args], cwd=APP_DIR,
                                 stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
 
     def launch(self, g):

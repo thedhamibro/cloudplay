@@ -7,6 +7,10 @@
 #   hyprctl dispatch 'hl.dsp.exec_cmd("/path/to/cloudplay/scripts/start.sh")'
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 
+# Match the session: Wayland when there is a Wayland socket, X11 otherwise. Same rule as the launcher.
+PLATFORM=x11
+[ -n "$WAYLAND_DISPLAY" ] && PLATFORM=wayland
+
 FORCE=0
 if [ "$1" = "--force" ]; then FORCE=1; shift; fi
 
@@ -48,7 +52,7 @@ PY
   fi
   cd "$ROOT" || exit 1
   mkdir -p "$HOME/.cache/jcloudplay/logs"
-  exec node_modules/electron/dist/electron . --ozone-platform=wayland --game "$1" \
+  exec node_modules/electron/dist/electron . --ozone-platform="$PLATFORM" --game "$1" \
     > "$HOME/.cache/jcloudplay/logs/$(date +%Y%m%d-%H%M%S)-game-$1.log" 2>&1
 fi
 exec python3 "$ROOT/launcher/jcloudplay-launcher.py"
