@@ -25,15 +25,15 @@ It's unofficial and has nothing to do with Jio. You need your own JioGames Cloud
 
 <table>
 <tr>
-<td width="50%" align="center"><b>Library</b><br><img src="docs/screenshots/library.jpg" alt="The launcher showing the game library as a cover grid"></td>
-<td width="50%" align="center"><b>Favourites</b><br><img src="docs/screenshots/favourites.jpg" alt="The Favourites tab with a dozen starred games"></td>
+<td width="50%" align="center" valign="top"><b>Library</b><br><img src="docs/screenshots/library.jpg" alt="The launcher showing the game library as a cover grid"></td>
+<td width="50%" align="center" valign="top"><b>Favourites</b><br><img src="docs/screenshots/favourites.jpg" alt="The Favourites tab with a dozen starred games"></td>
 </tr>
 <tr>
-<td width="50%" align="center"><b>In game, with stats</b><br><img src="docs/screenshots/hud.jpg" alt="Just Cause 4 running with the stats overlay in the top right corner"></td>
-<td width="50%" align="center"><b>Type to search</b><br><img src="docs/screenshots/search.jpg" alt="Search results for lego"></td>
+<td width="50%" align="center" valign="top"><b>In game, with stats</b><br><img src="docs/screenshots/hud.jpg" alt="Just Cause 4 running with the stats overlay in the top right corner"></td>
+<td width="50%" align="center" valign="top"><b>Type to search</b><br><img src="docs/screenshots/search.jpg" alt="Search results for lego"></td>
 </tr>
 <tr>
-<td width="50%" align="center"><b>Settings</b><br><img src="docs/screenshots/settings.jpg" alt="Settings dialog"></td>
+<td width="50%" align="center" valign="top"><b>Settings</b><br><img src="docs/screenshots/settings.jpg" alt="Settings dialog"></td>
 <td width="50%"></td>
 </tr>
 </table>
@@ -155,7 +155,7 @@ App menu entries can be managed from here too:
 ./launcher/jcloudplay-launcher --list-entries
 ```
 
-`./scripts/stop.sh` closes everything. Heads up: it kills **every** process named `electron`, so other apps running on a system Electron may go down with it.
+`./scripts/stop.sh` closes the game window and the launcher. Other Electron apps are left alone.
 
 ## Keys
 
