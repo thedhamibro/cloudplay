@@ -11,6 +11,18 @@ You can also [put your games in your app menu](#games-in-your-app-menu) and open
 
 It's unofficial and has nothing to do with Jio. You need your own JioGames Cloud account, and the games still run on their servers.
 
+## What you get
+
+- The whole catalog as a cover grid, with search, favourites, recents and filters by genre and vendor
+- Start screens skipped for you ("Enter Fullscreen", "Press any key", the green Play button)
+- A stats overlay: ping, jitter, packet loss, bitrate, FPS, resolution, decode time
+- Recording and screenshots
+- Playtime tracking, stored only on your machine
+- **Your games in your app menu**, with their cover as the icon. Click one and it goes straight into the game
+- A low latency switch, if your connection is good enough for it
+
+## Screenshots
+
 <table>
 <tr>
 <td width="50%" align="center"><b>Library</b><br><img src="docs/screenshots/library.jpg" alt="The launcher showing the game library as a cover grid"></td>
@@ -25,16 +37,6 @@ It's unofficial and has nothing to do with Jio. You need your own JioGames Cloud
 <td width="50%"></td>
 </tr>
 </table>
-
-## What you get
-
-- The whole catalog as a cover grid, with search, favourites, recents and filters by genre and vendor
-- Start screens skipped for you ("Enter Fullscreen", "Press any key", the green Play button)
-- A stats overlay: ping, jitter, packet loss, bitrate, FPS, resolution, decode time
-- Recording and screenshots
-- Playtime tracking, stored only on your machine
-- **Your games in your app menu**, with their cover as the icon. Click one and it goes straight into the game
-- A low latency switch, if your connection is good enough for it
 
 ## Before you install
 
@@ -107,8 +109,8 @@ Whatever you're on, you need Node 22.12 or newer. Only CachyOS has actually been
 ## Install
 
 ```sh
-git clone https://github.com/thedhamibro/cloudplay.git
-cd cloudplay
+git clone https://github.com/thedhamibro/jiocloudplay.git
+cd jiocloudplay
 ./scripts/install.sh
 ```
 
