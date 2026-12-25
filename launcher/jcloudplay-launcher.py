@@ -909,11 +909,12 @@ class Launcher(Adw.Application):
             row.connect('notify::selected', lambda r, _p: self.set_setting(key, values[r.get_selected()]))
             return row
 
-        has_gpu = shutil.which('wf-recorder') is not None
+        gpu_tool = 'wf-recorder' if os.environ.get('WAYLAND_DISPLAY') else 'ffmpeg'
+        has_gpu = shutil.which(gpu_tool) is not None
         g2.add(choice_row('Recording method',
                           'GPU uses the graphics chip, so the game keeps running smoothly. It records the screen area of the game window and your system audio, so keep the window visible'
-                          if has_gpu else 'GPU recording needs wf-recorder (sudo pacman -S wf-recorder). Until then the built-in recorder is used',
-                          'recordEngine', ['GPU (wf-recorder)', 'Built-in (uses the CPU)'], ['gpu', 'software'], 'gpu'))
+                          if has_gpu else f'GPU recording needs {gpu_tool} (sudo pacman -S {gpu_tool}). Until then the built-in recorder is used',
+                          'recordEngine', ['GPU', 'Built-in (uses the CPU)'], ['gpu', 'software'], 'gpu'))
         g2.add(choice_row('Recording resolution', 'Smaller means less work for the encoder and smaller files. Never above the stream size',
                           'recordHeight', ['Same as the stream', '1080p', '720p', '540p', '480p'], [0, 1080, 720, 540, 480], 0))
         g2.add(choice_row('Recording frame rate', 'Lower is lighter on the encoder',

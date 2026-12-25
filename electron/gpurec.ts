@@ -1,10 +1,12 @@
 import { ChildProcess, execFile, spawn } from 'child_process';
 import * as fs from 'fs';
+import { BrowserWindow, screen } from 'electron';
 import { logger } from './logger';
 
-// GPU recording: wf-recorder captures the game window's screen area and encodes it on the Intel iGPU
-// (VAAPI H.264), so the CPU stays free for the stream. It records what is on screen, so the game window
-// must be visible and system audio (the default output's monitor) is what you hear.
+// GPU recording: capture the game window's screen area and encode it on the Intel iGPU (VAAPI H.264),
+// so the CPU stays free for the stream. wf-recorder does this on Hyprland, ffmpeg (x11grab) on X11.
+// It records what is on screen, so the game window must be visible and system audio (the default
+// output's monitor) is what you hear.
 let proc: ChildProcess | null = null;
 let outFile = '';
 let startedAt = 0;
@@ -26,31 +28,70 @@ async function windowGeometry(): Promise<{ x: number; y: number; w: number; h: n
   }
 }
 
-export const gpuRecordingAvailable = async (): Promise<boolean> =>
-  (await run('wf-recorder', ['--version'])) !== '' && fs.existsSync('/dev/dri/renderD128') && (await windowGeometry()) !== null;
+const RENDER_NODE = '/dev/dri/renderD128';
+const X11_DEFAULT_FPS = 30; // x11grab copies every frame through the CPU, so "same as the stream" stays modest
 
-export interface GpuOptions { file: string; bitrateMbps: number; height: number; fps: number }
+// The game window's area in screen pixels, cut to the screen (x11grab refuses anything outside it).
+// Sizes are rounded down to even numbers for H.264.
+function x11Geometry(): { x: number; y: number; w: number; h: number } | null {
+  const win = BrowserWindow.getAllWindows().find((w) => w.isVisible() && !w.isMinimized());
+  if (!win) return null;
+  const b = win.getContentBounds();
+  const s = screen.getDisplayMatching(b).scaleFactor;
+  const all = screen.getAllDisplays().map((d) => d.bounds);
+  const right = Math.round(Math.max(...all.map((d) => d.x + d.width)) * s);
+  const bottom = Math.round(Math.max(...all.map((d) => d.y + d.height)) * s);
+  const x = Math.max(0, Math.round(b.x * s));
+  const y = Math.max(0, Math.round(b.y * s));
+  const w = (Math.min(right, Math.round((b.x + b.width) * s)) - x) & ~1;
+  const h = (Math.min(bottom, Math.round((b.y + b.height) * s)) - y) & ~1;
+  return w >= 64 && h >= 64 ? { x, y, w, h } : null;
+}
 
-// Resolves to the file path once wf-recorder is running, or null (the caller falls back to the built-in recorder).
-export async function startGpuRecording(o: GpuOptions): Promise<string | null> {
-  if (proc) return null;
-  const g = await windowGeometry();
-  if (!g || !fs.existsSync('/dev/dri/renderD128')) return null;
+// The recorder to run for this session, or null if it cannot work here.
+async function recorderCommand(o: GpuOptions): Promise<{ cmd: string; args: string[] } | null> {
+  if (!fs.existsSync(RENDER_NODE)) return null;
+  const wayland = !!process.env.WAYLAND_DISPLAY;
+  const g = wayland ? await windowGeometry() : x11Geometry();
+  if (!g) return null;
   const sink = await run('pactl', ['get-default-sink']);
+  const pixelH = wayland ? Math.round(g.h * (g as { scale?: number }).scale!) : g.h;
   // Scale on the GPU. Width follows the window's aspect ratio, rounded to an even number.
   let filter = 'scale_vaapi=format=nv12';
-  if (o.height > 0 && o.height < Math.round(g.h * g.scale)) {
+  if (o.height > 0 && o.height < pixelH) {
     const w = Math.round((g.w * o.height) / g.h / 2) * 2;
     filter = `scale_vaapi=w=${w}:h=${o.height}:format=nv12`;
   }
-  const args = ['-y', '-f', o.file, '-g', `${g.x},${g.y} ${g.w}x${g.h}`, '-c', 'h264_vaapi', '-d', '/dev/dri/renderD128', '-F', filter, '-p', `b=${Math.round(o.bitrateMbps * 1_000_000)}`];
-  if (o.fps > 0) args.push('-r', String(o.fps));
-  if (sink) args.push(`--audio=${sink}.monitor`, '--audio-backend=pipewire');
-  const p = spawn('wf-recorder', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const bitrate = String(Math.round(o.bitrateMbps * 1_000_000));
+  if (wayland) {
+    const args = ['-y', '-f', o.file, '-g', `${g.x},${g.y} ${g.w}x${g.h}`, '-c', 'h264_vaapi', '-d', RENDER_NODE, '-F', filter, '-p', `b=${bitrate}`];
+    if (o.fps > 0) args.push('-r', String(o.fps));
+    if (sink) args.push(`--audio=${sink}.monitor`, '--audio-backend=pipewire');
+    return { cmd: 'wf-recorder', args };
+  }
+  const args = ['-y', '-nostdin', '-loglevel', 'error', '-init_hw_device', `vaapi=va:${RENDER_NODE}`, '-filter_hw_device', 'va',
+    '-f', 'x11grab', '-framerate', String(o.fps || X11_DEFAULT_FPS), '-video_size', `${g.w}x${g.h}`, '-i', `${process.env.DISPLAY}+${g.x},${g.y}`];
+  if (sink) args.push('-f', 'pulse', '-i', `${sink}.monitor`);
+  args.push('-vf', `hwupload,${filter}`, '-c:v', 'h264_vaapi', '-b:v', bitrate);
+  if (sink) args.push('-c:a', 'aac', '-b:a', '128k');
+  args.push(o.file);
+  return { cmd: 'ffmpeg', args };
+}
+
+export interface GpuOptions { file: string; bitrateMbps: number; height: number; fps: number }
+
+// Resolves to the file path once the recorder is running, or null (the caller falls back to the built-in recorder).
+export async function startGpuRecording(o: GpuOptions): Promise<string | null> {
+  if (proc) return null;
+  const rec = await recorderCommand(o);
+  if (!rec) return null;
+  const { cmd, args } = rec;
+  const p = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'] });
   let err = '';
   p.stderr?.on('data', (d) => (err += String(d)));
   const failed = await new Promise<boolean>((resolve) => {
     p.once('exit', () => resolve(true));
+    p.once('error', () => resolve(true)); // not installed
     setTimeout(() => resolve(false), 1200);
   });
   if (failed) {
@@ -71,7 +112,7 @@ export async function startGpuRecording(o: GpuOptions): Promise<string | null> {
 export const gpuRecordingOn = () => proc !== null;
 export const gpuRecordingElapsed = () => (proc ? Date.now() - startedAt : 0);
 
-// SIGINT lets wf-recorder finish the file properly. Resolves when it has exited.
+// SIGINT lets the recorder finish the file properly. Resolves when it has exited.
 export function stopGpuRecording(): Promise<void> {
   const p = proc;
   if (!p) return Promise.resolve();
